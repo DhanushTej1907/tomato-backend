@@ -1,0 +1,185 @@
+# Architecture
+
+> **Status: design, written before the code.** Update each section as the code for it lands, and delete this line at the end. Items marked *(default)* are choices that can still change.
+
+One Node.js process runs the HTTP API, the dispatch worker and the live-tracking gateway as separate modules. Postgres holds every fact that matters. Redis holds rider positions and the job queue, and can be lost without losing an order.
+
+## Diagram
+
+```mermaid
+flowchart LR
+  C[Customer] & R[Restaurant] & D[Rider app] & P[Payment provider] & A[Admin] --> API
+  U[Uptime pinger] -->|/health| API
+  subgraph Render["Render: one Node.js process"]
+    API[Fastify API<br/>JWT, Zod, rate limits] --> BUS[In-process event bus]
+    W[Dispatch worker<br/>BullMQ consumer] --> BUS
+    BUS --> SSE[Tracking hub, SSE]
+    API --> AI[AI support, tool calls]
+  end
+  API -->|transactions| PG[(Neon Postgres)]
+  W -->|offers| PG
+  API -->|GEOADD + ZADD per ping| RD[(Upstash Redis)]
+  API -->|enqueue| RD
+  RD -->|jobs, GEOSEARCH| W
+  AI --> G[Gemini API]
+  SSE --> C
+```
+
+HTTP handlers validate, write to Postgres and enqueue. The worker finds the nearest free rider and writes an offer that lasts 30 seconds. The rider who accepts must win a conditional update in Postgres.
+
+## Order lifecycle
+
+| From | To | Who | Condition |
+|---|---|---|---|
+| PLACED | ACCEPTED | payment webhook *(default)* | payment succeeded, amount equals total |
+| ACCEPTED | READY | restaurant | enqueues dispatch |
+| READY | PICKED_UP | assigned rider | `rider_id` is set |
+| PICKED_UP | DELIVERED | assigned rider | frees one unit of capacity |
+| PLACED, ACCEPTED | CANCELLED | customer or restaurant | |
+| READY | CANCELLED | admin | releases the rider and cancels a live offer |
+
+- Rider assignment is a field (`rider_id`), not a status, so the five states stay as the brief wrote them.
+- A restaurant that sends ACCEPTED for an unpaid order gets 409 `PAYMENT_PENDING`. Once paid, it gets 200 and nothing changes.
+- Asking for the current status again returns 200 with no new event *(default)*. Any other illegal move returns 409 `INVALID_TRANSITION`.
+- The update includes `WHERE status = :from`, so two parallel transitions cannot both apply. Each success adds an `order_events` row in the same transaction.
+- A cancelled order that was paid is marked for refund (mock).
+
+**Idempotent creation.** `Idempotency-Key` is required. `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order. A repeat with the same body returns the original; with a different body it returns 422 `IDEMPOTENCY_KEY_REUSED`. The server computes the total.
+
+## Dispatch
+
+1. The restaurant marks the order READY. After the commit, a `find-rider` job is queued.
+2. The worker takes a short Redis lock on the order and reloads it. It stops if the order is not READY, has a rider, or has a pending offer.
+3. `GEOSEARCH` lists riders within 3 km, nearest first.
+4. It drops riders who are silent for 60 s, full, holding another pending offer, or already asked in this round.
+5. It scores the rest and inserts a PENDING offer with `expires_at = now() + 30 s`, then queues an `offer-timeout` job.
+6. On expiry or decline, the offer is closed and `find-rider` is queued again for the next rider.
+
+**Nobody available.** Retry after 5, 10 and 20 s while widening the radius to 5 and then 8 km. Then flag the order `NO_RIDER_AVAILABLE` for ops and keep retrying every 30 s with a new round, in which riders asked before may be asked again. A delivery that frees capacity also triggers a search. An order is never abandoned.
+
+**Startup.** A reconciler re-queues READY orders that have no rider and no live offer, and expires overdue offers.
+
+### Preventing double assignment
+
+```sql
+BEGIN;
+-- 1. The offer is mine, still pending, and inside its 30 seconds
+UPDATE offers SET status = 'ACCEPTED', responded_at = now()
+ WHERE id = $offer AND rider_id = $rider
+   AND status = 'PENDING' AND expires_at > now()
+RETURNING order_id;                       -- 0 rows: 409 OFFER_EXPIRED
+
+-- 2. The order still needs a rider
+UPDATE orders SET rider_id = $rider, assigned_at = now()
+ WHERE id = $order AND status = 'READY' AND rider_id IS NULL;
+                                          -- 0 rows: 409 ORDER_ALREADY_ASSIGNED
+-- 3. The rider has room
+UPDATE riders SET active_load = active_load + 1
+ WHERE id = $rider AND active_load < capacity;
+                                          -- 0 rows: 409 RIDER_AT_CAPACITY
+COMMIT;
+```
+
+Parallel attempts on one row wait for each other. The first commits; the next re-checks its `WHERE`, matches zero rows and rolls back. Constraints back this up if the code ever has a bug:
+
+- `offers`: unique `(order_id) WHERE status = 'PENDING'`, unique `(order_id) WHERE status = 'ACCEPTED'`, unique `(rider_id) WHERE status = 'PENDING'`
+- `riders`: `CHECK (active_load BETWEEN 0 AND capacity)`
+
+The Redis lock only avoids wasted work. If Redis is wrong or slow, no order is assigned twice.
+
+### A rider accepts after the timeout
+
+They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job has not run yet, because the accept checks `expires_at > now()` itself. An accept and a timeout at the same moment compete for the same offer row, and one wins. The clock is always the database's.
+
+## Rider locations
+
+Each ping is one Redis round trip: `GEOADD riders:geo` and `ZADD riders:seen <time>`. Postgres is not touched. A new position replaces the old one, so memory stays flat at one entry per rider.
+
+**Offline.** A rider whose last ping is over 60 s old is skipped by every search. A sweeper also removes stale riders every 15 s while any are active.
+
+**Scaling.** 50,000 orders a day needs roughly 2,000 riders at peak *(estimate)*, which is 400 pings a second and well within one Redis. After that: run more API instances, split the GEO key by zone, then buffer pings in a stream if history is needed.
+
+## Live tracking and ETA
+
+`GET /api/orders/:id/track` is Server-Sent Events, open to the order's customer, restaurant, rider and admin. Browsers cannot set headers on `EventSource`, so `?token=` is also accepted, and is redacted from logs.
+
+The first event is a full snapshot, so reconnecting always recovers. Then come `status`, `location` and `eta` events, with a heartbeat every 15 s.
+
+ETA = haversine distance × 1.3 road factor ÷ 20 km/h *(defaults)*:
+- before pickup: rider to restaurant, plus restaurant to customer, plus any preparation time left
+- after pickup: rider to customer
+
+It is recomputed on every ping of the assigned rider and is at least 1 minute until DELIVERED.
+
+## Payments webhook
+
+1. Keep the raw body, because the signature covers the exact bytes.
+2. Parse `X-Signature: t=...,v1=...`. Missing or malformed: 400 `INVALID_SIGNATURE`.
+3. Reject a timestamp more than 300 s from now.
+4. Compare HMAC-SHA256 of `<t>.<raw body>` with `timingSafeEqual`.
+5. In one transaction, insert the event id into `payment_events`. If it exists, return 200 `{"duplicate": true}` and change nothing.
+6. If the amount equals the order total, mark it paid and move PLACED to ACCEPTED. A wrong amount is recorded and does not accept the order.
+
+## AI support
+
+The model receives the question and these tools: `get_order`, `get_order_timeline`, `get_rider_location`, `get_eta`, `classify_delay`. Each tool checks that the caller may see the order. The loop stops after 4 calls.
+
+A guard compares any status in the answer with the real one. On a mismatch, an LLM error or a used-up quota, a template built from the same tool results answers instead. The response includes those results as `facts`.
+
+`classify_delay` is plain code over `order_events` and `offers`: `PAYMENT_PENDING`, `RESTAURANT_PREP_SLOW`, `NO_RIDER_AVAILABLE`, `OFFERS_TIMING_OUT`, `RIDER_FAR_AWAY`, `RIDER_STALLED`, `NOT_LATE`. `GET /api/admin/delays` reports them for ops.
+
+## Bonus features
+
+- **Batching.** A rider holding one order not yet picked up scores higher for another from the same restaurant, or one within 500 m, if the detour adds at most 30%. The capacity guard still applies. Batched orders share a `batch_id`.
+- **Surge.** Ratio = waiting READY orders ÷ free riders within 3 km. Above 1.5, start at 5 km, allow a 50% detour and serve the oldest orders first. The 30 s offer window never changes.
+- **Rate limiting.** In memory, per user (per IP without a token), all limits from env. Limits are generous because the graders' simulator may run from one IP.
+
+## Data model
+
+Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is integer paise.
+
+| Table | Main columns | Protection |
+|---|---|---|
+| users | role, name, email, password_hash | unique email |
+| restaurants | owner_user_id, name, lat, lng, avg_prep_min | |
+| riders | user_id, capacity, active_load, status | CHECK on load |
+| orders | customer_id, restaurant_id, status, items, total_paise, payment_status, rider_id, batch_id, drop_lat, drop_lng, idempotency_key, request_hash, time of each status | UNIQUE (customer_id, idempotency_key) |
+| order_events | order_id, from_status, to_status, actor_role, actor_id, meta | append only |
+| offers | order_id, rider_id, status, round, expires_at, responded_at | three partial unique indexes |
+| payment_events | id (the provider's event id), type, order_id, amount, raw | primary key removes duplicates |
+| support_queries | user_id, order_id, question, answer, tools_used, delay_reason, model, latency_ms | |
+
+Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispatch:*`.
+
+## API
+
+| Route | Who |
+|---|---|
+| `POST /api/orders` | customer |
+| `GET /api/orders/:id` | its customer, restaurant, rider; admin |
+| `POST /api/orders/:id/status` | depends on the transition |
+| `GET /api/orders/:id/track` | its customer, restaurant, rider; admin |
+| `POST /api/riders/:id/location` | that rider |
+| `GET /api/riders/:id/offers` | that rider |
+| `POST /api/riders/:id/offers/:offerId/accept` | that rider |
+| `POST /api/riders/:id/offers/:offerId/decline` (extra) | that rider |
+| `POST /api/payments/webhook` | signed provider |
+| `POST /api/support/ask` | customer, admin |
+| `GET /api/admin/delays` (extra) | admin |
+| `POST /api/eval/actors` | graders, only when `EVAL_ENABLED=true` |
+| `POST /api/auth/login` (extra) | anyone |
+| `GET /health`, `GET /docs` | public |
+
+## Trade-offs
+
+| Choice | Gain | Cost | At larger scale |
+|---|---|---|---|
+| One process for API, worker and SSE | free, simple to deploy | they share CPU and restart together | split the worker out |
+| Postgres guards, not a Redis lock, for correctness | safe if Redis fails | a short row lock per accept | same design |
+| One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
+| SSE hub and rate limits in memory | no Redis commands spent | one instance only | Redis pub/sub and shared counters |
+| BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |
+| Straight-line ETA | free, instant, checkable by hand | ignores roads and traffic | routing API |
+| Free tiers | no cost | Render sleeps without a ping, Neon wakes slowly | paid plans |
+
+**Free-tier limits** (checked 21 Dec 2026, check again at deploy): Upstash 500K commands a month, Neon 100 compute-hours a month with sleep after 5 idle minutes, Render about 750 hours a month, enough for one always-on service.

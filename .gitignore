@@ -1,0 +1,15 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+
+# secrets: only .env.example is ever committed
+.env
+.env.*
+!.env.example
+
+# the organisers' text, kept on your PC only
+docs/BRIEF.md
+
+.claude/settings.local.json
