@@ -1,0 +1,81 @@
+// The only file that reads process.env. Everything else imports `config` from here,
+// so a missing or wrong setting stops the server at startup instead of failing mid-request.
+import { z } from 'zod';
+
+// Env values are always strings. z.coerce.number() turns "3000" into 3000.
+const positiveInt = z.coerce.number().int().positive();
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: positiveInt.default(3000),
+  // 0.0.0.0 listens on every network interface; Render needs this to reach the app.
+  HOST: z.string().default('0.0.0.0'),
+  LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']).default('info'),
+
+  DATABASE_URL: z.url(),
+  REDIS_URL: z.url(),
+  TEST_DATABASE_URL: z.url().optional(),
+  TEST_REDIS_URL: z.url().optional(),
+
+  JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(1),
+
+  // Only the exact text "true" turns this on. z.coerce.boolean() would be wrong here:
+  // it treats any non-empty string as true, so EVAL_ENABLED=false would enable the endpoint.
+  EVAL_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+
+  GEMINI_API_KEY: z.string().optional(),
+  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+
+  OFFER_TTL_SECONDS: positiveInt.default(30),
+  RIDER_OFFLINE_SECONDS: positiveInt.default(60),
+  // "3,5,8" becomes [3, 5, 8]: the search radius in km for each retry.
+  SEARCH_RADIUS_KM: z
+    .string()
+    .default('3,5,8')
+    .transform((text) => text.split(',').map((part) => Number(part.trim())))
+    .pipe(z.array(z.number().positive()).min(1)),
+
+  RATE_LIMIT_LOCATION: positiveInt.default(60),
+  RATE_LIMIT_ORDERS: positiveInt.default(300),
+  RATE_LIMIT_SUPPORT: positiveInt.default(10),
+  RATE_LIMIT_USER: positiveInt.default(600),
+  RATE_LIMIT_IP: positiveInt.default(6000),
+});
+
+export type Config = z.infer<typeof envSchema>;
+
+/** Parses an env object. Throws an Error listing every problem, one per line. */
+export function parseEnv(env: Record<string, string | undefined>): Config {
+  // `GEMINI_API_KEY=` in .env arrives as "". Treat empty as unset so defaults apply.
+  const cleaned = Object.fromEntries(Object.entries(env).filter(([, value]) => value !== ''));
+
+  const result = envSchema.safeParse(cleaned);
+  if (!result.success) {
+    const lines = result.error.issues.map((issue) => {
+      const name = issue.path.join('.');
+      // Zod says "expected string, received undefined" for a missing value; say it plainly.
+      const message = cleaned[name] === undefined ? 'missing' : issue.message;
+      return `  - ${name}: ${message}`;
+    });
+    throw new Error(`Invalid environment:\n${lines.join('\n')}`);
+  }
+  return result.data;
+}
+
+function loadConfig(): Config {
+  try {
+    return parseEnv(process.env);
+  } catch (error) {
+    // The logger does not exist yet, so print straight to stderr. Only names and
+    // reasons are printed, never the values, which may be secrets.
+    console.error((error as Error).message);
+    console.error('Copy .env.example to .env and fill it in (see README.md, "Local setup").');
+    process.exit(1);
+  }
+}
+
+export const config = loadConfig();

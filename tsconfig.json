@@ -1,0 +1,19 @@
+{
+  // Used by `npm run typecheck` and the editor. tsconfig.build.json extends it to emit dist/.
+  "compilerOptions": {
+    "target": "ES2024",
+    // NodeNext makes TypeScript follow Node's own ESM rules: a relative import must name the
+    // file Node will run, so we write `import { config } from './config.js'` even in a .ts file.
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": ["src", "test", "vitest.config.ts"]
+}

@@ -1,0 +1,11 @@
+{
+  // `npm run build`: compile src/ to dist/ for `npm start`. Tests are not compiled.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "sourceMap": true
+  },
+  "include": ["src"]
+}
