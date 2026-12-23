@@ -1,18 +1,15 @@
 import { defineConfig } from 'vitest/config';
+import { testEnv } from './test/support/test-env.js';
 
 export default defineConfig({
   test: {
     environment: 'node',
     include: ['test/**/*.test.ts'],
-    // Made-up values only. Tests never read .env and never touch Neon or Upstash.
-    env: {
-      NODE_ENV: 'test',
-      LOG_LEVEL: 'silent',
-      DATABASE_URL: 'postgres://tomato:tomato@localhost:5432/tomato_test',
-      REDIS_URL: 'redis://localhost:6379/1',
-      JWT_SECRET: 'test-only-jwt-secret-not-used-anywhere-real',
-      PAYMENT_WEBHOOK_SECRET: 'whsec_test_fake',
-      EVAL_ENABLED: 'true',
-    },
+    env: testEnv,
+    // Runs once before any test: creates and migrates the test database.
+    globalSetup: ['test/support/global-setup.ts'],
+    // Every test file shares one database and empties it before each test. Running the
+    // files one at a time stops one file's cleanup from deleting another file's rows.
+    fileParallelism: false,
   },
 });

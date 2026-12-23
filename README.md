@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: only the server skeleton exists so far (health check, API docs, error format).
+> Work in progress: the server skeleton (health check, API docs, error format) and the database schema exist so far.
 
 ## Prerequisites
 
@@ -18,6 +18,7 @@ Run these in PowerShell from the repo folder:
 Copy-Item .env.example .env    # once; then edit .env if needed
 docker compose up -d           # starts Postgres and Redis
 npm install                    # downloads the libraries in package.json
+npm run db:migrate             # creates or updates the tables in your local database
 npm run dev                    # starts the server, restarts on every save; Ctrl+C stops it
 ```
 
@@ -25,7 +26,7 @@ Then open:
 - http://localhost:3000/health: `{"status":"ok","uptime_s":...}`
 - http://localhost:3000/docs: every endpoint, with a "Try it out" button
 
-Run the tests (they use made-up settings, not your `.env`):
+Run the tests (they use made-up settings, not your `.env`). Docker must be running: the tests use a separate local database, `tomato_test`, which they create and migrate by themselves and empty before each test.
 
 ```powershell
 npm test
@@ -42,7 +43,9 @@ If a setting in `.env` is missing or wrong, the server stops at startup and name
 | `npm start` | Run the compiled `dist/` (used in production) |
 | `npm run typecheck` | Check types without compiling |
 | `npm test` | Run all tests once |
-| `npm run db:generate`, `db:migrate`, `db:seed` | Database migrations and seed data. Not working yet: the database layer arrives in the next step |
+| `npm run db:generate` | After editing `src/db/schema.ts`: write a new migration SQL file into `drizzle/` |
+| `npm run db:migrate` | Apply any migration the database (`DATABASE_URL`) has not had yet. Safe to repeat |
+| `npm run db:seed` | Seed test logins. Not working yet: arrives with auth |
 
 ## Error format
 
@@ -71,3 +74,4 @@ Every error has the same shape, whatever went wrong:
 |---|---|---|
 | Design and planning | Suggested the tech stack and hosting, and drafted the architecture and build plan | Chose Node.js and TypeScript, approved the stack and free hosting |
 | Backend skeleton | Wrote the server, settings check, error format, `/health`, `/docs` and the tests | Read and approved the plan, checked `/health` and `/docs` in the browser, ran all 15 tests |
+| Database schema | Wrote the Drizzle schema, the first migration, the test-database setup and tests proving Postgres refuses double offers, double acceptance and overload | Read and approved the plan, read the migration SQL and the constraint explanations, ran the migration and the tests |

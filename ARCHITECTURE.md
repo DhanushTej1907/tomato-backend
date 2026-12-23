@@ -136,18 +136,20 @@ A guard compares any status in the answer with the real one. On a mismatch, an L
 
 ## Data model
 
-Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is integer paise.
+Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is integer paise. The schema is `src/db/schema.ts`; the SQL is in `drizzle/`.
 
 | Table | Main columns | Protection |
 |---|---|---|
 | users | role, name, email, password_hash | unique email |
 | restaurants | owner_user_id, name, lat, lng, avg_prep_min | |
-| riders | user_id, capacity, active_load, status | CHECK on load |
-| orders | customer_id, restaurant_id, status, items, total_paise, payment_status, rider_id, batch_id, drop_lat, drop_lng, idempotency_key, request_hash, time of each status | UNIQUE (customer_id, idempotency_key) |
-| order_events | order_id, from_status, to_status, actor_role, actor_id, meta | append only |
+| riders | user_id, capacity, active_load, status | `CHECK (active_load BETWEEN 0 AND capacity)`, `CHECK (capacity >= 1)`, one rider row per user |
+| orders | customer_id, restaurant_id, status, items, total_paise, payment_status, rider_id, batch_id, drop_lat, drop_lng, idempotency_key, request_hash, time of each status | UNIQUE (customer_id, idempotency_key), `CHECK (total_paise >= 0)`; indexes on status and rider_id |
+| order_events | order_id, from_status, to_status, actor_role, actor_id, meta | append only; index on order_id |
 | offers | order_id, rider_id, status, round, expires_at, responded_at | three partial unique indexes |
-| payment_events | id (the provider's event id), type, order_id, amount, raw | primary key removes duplicates |
+| payment_events | id (the provider's event id), type, order_id, amount_paise, raw | primary key removes duplicates; no foreign key on order_id, so a webhook for an unknown order is still recorded |
 | support_queries | user_id, order_id, question, answer, tools_used, delay_reason, model, latency_ms | |
+
+Enums, which Postgres enforces: `user_role` customer, restaurant, rider, admin. `order_status` PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED. `offer_status` PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED. `payment_status` PENDING, PAID, REFUND_PENDING. `rider_status` ACTIVE, INACTIVE. `order_events.actor_role` is plain text, so it can also be `system` or `payment`.
 
 Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispatch:*`.
 
