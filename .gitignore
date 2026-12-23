@@ -13,3 +13,5 @@ coverage/
 docs/BRIEF.md
 
 .claude/settings.local.json
+/CLAUDE.md
+/docs/
