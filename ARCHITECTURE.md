@@ -208,6 +208,17 @@ Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispat
 | `GET /api/auth/me` (extra) | any valid token |
 | `GET /health`, `GET /docs` | public |
 
+## Deployment
+
+One Render free web service, built from [`render.yaml`](render.yaml); setup steps in [DEPLOY.md](DEPLOY.md).
+
+- **Build:** `npm ci --include=dev`, `npm run build`, `npm run db:migrate`, `npm run db:seed`. Migrations run in the build because the free plan has no pre-deploy step: a failed migration fails the build and the old version keeps serving. The seed is an upsert, so it is safe on every deploy.
+- **Start:** `node dist/server.js`, with no npm or shell in between, so Render's SIGTERM reaches the graceful shutdown in `server.ts`. The app listens on `0.0.0.0:$PORT`.
+- **Health check:** `/health`, which touches neither Postgres nor Redis.
+- **Postgres:** Neon's *direct* connection string (not the `-pooler` one) with `sslmode=verify-full`. One process with a pool of at most 10 is far below the direct limit (about 105), and Neon requires direct for migrations. Switch to the pooled string only if connections grow.
+- **Redis:** Upstash over TLS (`rediss://`).
+- **Secrets:** `DATABASE_URL`, `REDIS_URL` and `PAYMENT_WEBHOOK_SECRET` exist only in Render's settings. Render generates `JWT_SECRET`.
+
 ## Trade-offs
 
 | Choice | Gain | Cost | At larger scale |
@@ -220,4 +231,7 @@ Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispat
 | Straight-line ETA | free, instant, checkable by hand | ignores roads and traffic | routing API |
 | Free tiers | no cost | Render sleeps without a ping, Neon wakes slowly | paid plans |
 
-**Free-tier limits** (checked 21 Dec 2026, check again at deploy): Upstash 500K commands a month, Neon 100 compute-hours a month with sleep after 5 idle minutes, Render about 750 hours a month, enough for one always-on service.
+**Free-tier limits** (checked again 23 Dec 2026):
+- **Upstash:** 500K commands a month, 256 MB, 1 database.
+- **Neon:** 100 compute-hours a month (about 400 h at the smallest size), 1 GB storage, sleeps after 5 idle minutes and cannot be kept awake on free.
+- **Render:** 750 hours a month, enough for one always-on service. It sleeps after 15 minutes without requests, hence the 10-minute `/health` ping, and has no pre-deploy step.

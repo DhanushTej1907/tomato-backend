@@ -1,0 +1,49 @@
+# Render Blueprint: describes the one web service, so Render can create it from this file
+# (Dashboard > New > Blueprint). Step-by-step setup is in DEPLOY.md.
+#
+# No secret values here. Secrets are marked `sync: false`: Render asks for them in the
+# dashboard when the Blueprint is created, and they are stored only in Render.
+services:
+  - type: web
+    name: tomato-backend
+    runtime: node
+    plan: free
+    # Near India. Neon and Upstash are created in Singapore too, so queries stay short.
+    region: singapore
+    # Node version: Render reads "engines" in package.json (>=24 <25), so it runs Node 24.
+    #
+    # --include=dev: NODE_ENV=production (below) also applies during the build, and then
+    # npm would skip devDependencies, including TypeScript (tsc) and tsx, which the build needs.
+    #
+    # Migrations and the seed run here, not at start: Render's free plan has no pre-deploy
+    # step. If a migration fails, the build fails and the old version keeps serving. The
+    # seed creates the README test logins and is safe to run on every deploy.
+    buildCommand: npm ci --include=dev && npm run build && npm run db:migrate && npm run db:seed
+    # Plain node, no npm or shell in between, so Render's SIGTERM reaches our shutdown code.
+    startCommand: node dist/server.js
+    # Touches neither Postgres nor Redis (CLAUDE.md rule 11).
+    healthCheckPath: /health
+    # Redeploy on every push to the connected branch.
+    autoDeployTrigger: commit
+    # HOST and PORT are not set: config.ts defaults HOST to 0.0.0.0, and Render sets PORT.
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: EVAL_ENABLED
+        value: "true"
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      # Render generates a random 256-bit value once; nobody has to paste or see it.
+      - key: JWT_SECRET
+        generateValue: true
+      # Neon direct connection string (host without "-pooler"), with sslmode=verify-full.
+      - key: DATABASE_URL
+        sync: false
+      # Upstash connection string, starting with rediss:// (TLS).
+      - key: REDIS_URL
+        sync: false
+      # The value docs/BRIEF.md gives under "Test hooks".
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false

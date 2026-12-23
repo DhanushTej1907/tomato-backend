@@ -1,0 +1,43 @@
+// Runs the smoke checks against a real local server on a free port, so scripts/smoke.ts
+// keeps matching the API as it changes.
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { buildApp, type App } from '../src/app.js';
+import { closeDb } from '../src/db/client.js';
+import { seedTestLogins } from '../src/modules/auth/test-logins.js';
+import { runSmokeChecks } from '../scripts/smoke-checks.js';
+import { resetDb } from './support/db.js';
+
+let app: App;
+let baseUrl: string;
+
+beforeAll(async () => {
+  await resetDb();
+  // The deployment seeds in its build command; here we seed by hand.
+  await seedTestLogins();
+  app = await buildApp({ evalEnabled: true });
+  // Port 0 asks the operating system for any free port.
+  baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
+});
+
+afterAll(async () => {
+  await app.close();
+  await closeDb();
+});
+
+it('passes every smoke check against a running server', async () => {
+  const results = await runSmokeChecks(baseUrl);
+
+  const failed = results.filter((result) => !result.ok);
+  expect(failed).toEqual([]);
+  expect(results.map((result) => result.name)).toHaveLength(8);
+});
+
+it('says the seed has not run when the README login is missing', async () => {
+  await resetDb();
+
+  const results = await runSmokeChecks(baseUrl);
+
+  const login = results.find((result) => result.name === 'README customer login works');
+  expect(login).toMatchObject({ ok: false });
+  expect(login?.detail).toContain('the seed has not run');
+});

@@ -92,6 +92,20 @@ Tokens last `JWT_EXPIRES_IN` (default 7 days).
 | `npm run db:migrate` | Apply any migration the database (`DATABASE_URL`) has not had yet. Safe to repeat |
 | `npm run db:seed` | Create or reset the test logins above. Safe to repeat |
 | `npm run pay -- <order_id> <amount>` | Mock payment provider: sign and send a payment webhook (see "Payments") |
+| `npm run smoke -- <base_url>` | Short end-to-end check of a running server: health, docs, login, forged webhook, eval actors, an idempotent order (see "Deployment") |
+
+## Deployment
+
+Live: *(link added after the first deploy)*. API docs at `/docs`, health check at `/health`.
+
+It runs on Render (app), Neon (Postgres) and Upstash (Redis), all free tiers. [`render.yaml`](render.yaml) describes the service, and [DEPLOY.md](DEPLOY.md) gives the setup step by step. Each deploy runs the migrations and the test-login seed before it starts the server.
+
+Check any running server end to end:
+
+```powershell
+npm run smoke                                        # local server on port 3000
+npm run smoke -- https://example.onrender.com        # another server
+```
 
 ## Error format
 
@@ -125,3 +139,4 @@ Every error has the same shape, whatever went wrong:
 | Creating and reading orders | Wrote `POST /api/orders` (idempotent with `ON CONFLICT DO NOTHING` and a request hash), `GET /api/orders/:id` with its visibility rule, and their tests (20 parallel creates give one order) | Chose the body rules: `restaurant_id` required with a `restaurantId` alias, defaults for the rest, 400 for a field that is sent but invalid; read and approved the plan |
 | Order state machine | Wrote the transition table, the one `transitionOrder` function (guarded UPDATE + event in one transaction), `POST /api/orders/:id/status`, the cancellation rules with lock order offers, orders, riders, the dispatch hook, and 70 tests (every legal move, all 23 illegal pairs, wrong roles, parallel cancels) | Reviewed the table before the code; decided admins may also cancel PLACED and ACCEPTED orders, and that the loser of a race gets 200 when the order already has the status it asked for |
 | Payment webhook | Wrote `POST /api/payments/webhook` (raw body for that route only, HMAC check with `timingSafeEqual`, 300 s window, event id recorded once with `ON CONFLICT DO NOTHING`), the `applySuccessfulPayment` policy function, the `scripts/pay.ts` mock provider and 24 tests (forged, stale and replayed events, 10 parallel copies, wrong amount, unknown order) | Chose 400 for every signature failure and 200 with a `result` field for verified events that cannot accept the order; added the rule that a correct payment for a cancelled order is marked `REFUND_PENDING`; read and approved the plan |
+| First deploy | Checked the current Render, Neon and Upstash docs; wrote `render.yaml` (migrate and seed in the build, plain `node` start), `DEPLOY.md`, the `scripts/smoke.ts` check with its test, and a Postgres pool error handler | Approved the plan; added the seed to the build, the README-login smoke check and the 0.0.0.0/PORT check |

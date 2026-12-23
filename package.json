@@ -16,7 +16,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx --env-file-if-exists=.env src/db/migrate.ts",
     "db:seed": "tsx --env-file-if-exists=.env src/db/seed.ts",
-    "pay": "tsx --env-file-if-exists=.env scripts/pay.ts"
+    "pay": "tsx --env-file-if-exists=.env scripts/pay.ts",
+    "smoke": "tsx scripts/smoke.ts"
   },
   "dependencies": {
     "@fastify/jwt": "^10.2.10",
