@@ -1,0 +1,115 @@
+// Request and response shapes for /api/orders.
+//
+// The brief gives no request body (docs/BRIEF.md, note U1), so the body is lenient:
+// only the restaurant is required, and every other field has a default. But a field that
+// IS sent must be valid: an empty items list or qty 0 is a 400, not silently replaced.
+import { z } from 'zod';
+
+// Defaults used when the client leaves a field out. Prices are in rupees, like `total`.
+export const DEFAULT_ITEM = { name: 'Item', qty: 1, price: 100 } as const;
+// With no drop point, the order goes to a random point this close to the restaurant.
+export const DEFAULT_DROP_KM = 3;
+
+// Limits keep the largest possible total (30 items x 20 x Rs 10,000 = 600,000,000 paise)
+// far below the integer column's limit of about 2,147,000,000.
+const itemSchema = z.object({
+  name: z.string().trim().min(1).max(100).default(DEFAULT_ITEM.name),
+  qty: z.number().int().min(1).max(20).default(DEFAULT_ITEM.qty),
+  // Rupees, may have paise (120.5). Converted to integer paise in the service.
+  price: z.number().min(0).max(10_000).default(DEFAULT_ITEM.price),
+});
+
+const pointSchema = z.object({
+  lat: z.number().min(-90).max(90),
+  lng: z.number().min(-180).max(180),
+});
+
+export const createOrderBodySchema = z
+  .object({
+    restaurant_id: z.uuid().optional(),
+    // Same field in camelCase, in case a client sends that. restaurant_id wins if both are sent.
+    restaurantId: z.uuid().optional(),
+    items: z
+      .array(itemSchema)
+      .min(1)
+      .max(30)
+      .default(() => [{ ...DEFAULT_ITEM }]),
+    drop: pointSchema.optional(),
+  })
+  .refine((body) => body.restaurant_id !== undefined || body.restaurantId !== undefined, {
+    message: 'restaurant_id is required',
+    path: ['restaurant_id'],
+  })
+  .meta({
+    description:
+      'Only restaurant_id (or restaurantId) is required. Defaults: items = one "Item" at Rs 100; ' +
+      'qty = 1; price = 100 (rupees); drop = a random point within 3 km of the restaurant. ' +
+      'Unknown fields, including any "total", are ignored: the server computes the total.',
+    examples: [
+      {
+        restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+        items: [
+          { name: 'Masala Dosa', qty: 2, price: 120.5 },
+          { name: 'Filter Coffee', qty: 1, price: 40 },
+        ],
+        drop: { lat: 12.975, lng: 77.6 },
+      },
+    ],
+  });
+
+export type CreateOrderBody = z.infer<typeof createOrderBodySchema>;
+
+// Fastify gives header names in lower case. loose() keeps the other headers on
+// request.headers instead of stripping them.
+export const createOrderHeadersSchema = z
+  .object({
+    'idempotency-key': z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .meta({
+        description:
+          'Required. Any unique string per order, e.g. a UUID. Sending the same key and body again returns the same order.',
+        examples: ['7f3a9c1e-2b4d-4e8f-9a6b-1c2d3e4f5a6b'],
+      }),
+  })
+  .loose();
+
+export const orderIdParamsSchema = z.object({ id: z.uuid() });
+
+export const orderResponseSchema = z
+  .object({
+    id: z.uuid(),
+    status: z.enum(['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']),
+    // Rupees. Stored as integer paise; 340.5 here is 34050 in the database.
+    total: z.number(),
+    items: z.array(z.object({ name: z.string(), qty: z.number().int(), price: z.number() })),
+    customer_id: z.uuid(),
+    restaurant_id: z.uuid(),
+    rider_id: z.uuid().nullable(),
+    payment_status: z.enum(['PENDING', 'PAID', 'REFUND_PENDING']),
+    drop: pointSchema,
+    created_at: z.string(),
+  })
+  .meta({
+    examples: [
+      {
+        id: '5d6e7f80-1a2b-4c3d-8e9f-0a1b2c3d4e5f',
+        status: 'PLACED',
+        total: 281,
+        items: [
+          { name: 'Masala Dosa', qty: 2, price: 120.5 },
+          { name: 'Filter Coffee', qty: 1, price: 40 },
+        ],
+        customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
+        restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+        rider_id: null,
+        payment_status: 'PENDING',
+        drop: { lat: 12.975, lng: 77.6 },
+        created_at: '2026-12-23T10:15:00.000Z',
+      },
+    ],
+  });
+
+export type OrderResponse = z.infer<typeof orderResponseSchema>;

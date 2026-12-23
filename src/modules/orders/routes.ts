@@ -1,0 +1,82 @@
+// HTTP only: check the token, validate, call the service, answer.
+//
+// The auth checks run in onRequest, before body validation, so a request with no token
+// gets 401 rather than a 400 about its body.
+import type { FastifyInstance } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import { errorResponseSchema } from '../../lib/errors.js';
+import { authenticate, requireRole } from '../auth/guards.js';
+import {
+  createOrderBodySchema,
+  createOrderHeadersSchema,
+  orderIdParamsSchema,
+  orderResponseSchema,
+} from './schemas.js';
+import { assertCanViewOrder, createOrder, formatOrder, getOrder } from './service.js';
+
+export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
+  const app = fastify.withTypeProvider<ZodTypeProvider>();
+
+  // '' rather than '/', so the path is exactly /api/orders as in the brief (and in /docs).
+  app.post(
+    '',
+    {
+      onRequest: requireRole('customer'),
+      schema: {
+        summary: 'Place an order (idempotent)',
+        description:
+          'Customer only. Needs an Idempotency-Key header. The same key with the same body returns the ' +
+          'original order (201, with header Idempotent-Replayed: true); the same key with a different body ' +
+          'gives 422 IDEMPOTENCY_KEY_REUSED. The total is computed by the server and returned in rupees.',
+        tags: ['orders'],
+        security: [{ bearerAuth: [] }],
+        headers: createOrderHeadersSchema,
+        body: createOrderBodySchema,
+        response: {
+          201: orderResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          404: errorResponseSchema,
+          422: errorResponseSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const { order, replayed } = await createOrder(
+        request.user,
+        request.headers['idempotency-key'],
+        request.body,
+      );
+      if (replayed) reply.header('idempotent-replayed', 'true');
+      // 201 both times: a retry gets the same answer the first request got.
+      return reply.status(201).send(formatOrder(order));
+    },
+  );
+
+  app.get(
+    '/:id',
+    {
+      onRequest: authenticate,
+      schema: {
+        summary: 'Get an order',
+        description: "Visible to the order's customer, its restaurant, its assigned rider, and admins.",
+        tags: ['orders'],
+        security: [{ bearerAuth: [] }],
+        params: orderIdParamsSchema,
+        response: {
+          200: orderResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          404: errorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const order = await getOrder(request.params.id);
+      assertCanViewOrder(request.user, order);
+      return formatOrder(order);
+    },
+  );
+}

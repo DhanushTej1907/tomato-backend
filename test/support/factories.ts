@@ -53,7 +53,7 @@ export async function insertOrder(fields: Partial<typeof orders.$inferInsert> = 
   const [row] = await db
     .insert(orders)
     .values({
-      items: [{ name: 'Masala Dosa', qty: 1, price: 120 }],
+      items: [{ name: 'Masala Dosa', qty: 1, price_paise: 12000 }],
       totalPaise: 12000,
       dropLat: 12.975,
       dropLng: 77.6,

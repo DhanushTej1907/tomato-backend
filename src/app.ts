@@ -17,6 +17,7 @@ import { errorHandler, notFoundHandler } from './lib/errors.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { formatUser } from './modules/auth/tokens.js';
 import { evalRoutes } from './modules/eval/routes.js';
+import { orderRoutes } from './modules/orders/routes.js';
 
 /** Hides the value of ?token=... so tokens never reach the logs (CLAUDE.md, "Security"). */
 function maskTokenInUrl(url: string): string {
@@ -114,6 +115,7 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOp
   );
 
   await app.register(authRoutes, { prefix: '/api/auth' });
+  await app.register(orderRoutes, { prefix: '/api/orders' });
   if (evalEnabled) {
     await app.register(evalRoutes, { prefix: '/api/eval' });
   }

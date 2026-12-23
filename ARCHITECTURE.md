@@ -58,7 +58,15 @@ Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an 
 - The update includes `WHERE status = :from`, so two parallel transitions cannot both apply. Each success adds an `order_events` row in the same transaction.
 - A cancelled order that was paid is marked for refund (mock).
 
-**Idempotent creation.** `Idempotency-Key` is required. `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order. A repeat with the same body returns the original; with a different body it returns 422 `IDEMPOTENCY_KEY_REUSED`. The server computes the total.
+**Idempotent creation.** `Idempotency-Key` is required (missing or blank: 400). `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order: a second insert waits for the first to commit, then inserts nothing, and we read the winner's row. Each order stores `request_hash`, a SHA-256 of the request in normalized form (defaults filled in, alias resolved, unknown fields dropped). A repeat with the same hash returns the original order with the same 201 and the header `Idempotent-Replayed: true`; a different hash gives 422 `IDEMPOTENCY_KEY_REUSED`. Keys are per customer, so two customers may use the same key. The creation writes an `order_events` row (null → PLACED) in the same transaction.
+
+**Order body** *(default; the brief gives none)*. `{"restaurant_id", "items": [{"name", "qty", "price"}], "drop": {"lat", "lng"}}`, prices in rupees.
+- Only `restaurant_id` is required; `restaurantId` is accepted too. Missing: 400. Unknown restaurant: 404 `RESTAURANT_NOT_FOUND`.
+- Left out, the rest get defaults: items = one "Item" at ₹100, qty = 1, price = ₹100, name = "Item", drop = a random point within 3 km of the restaurant.
+- A field that is sent must be valid, or it is a 400: 1 to 30 items, qty an integer from 1 to 20, price from ₹0 to ₹10,000, real coordinates.
+- The server computes the total as Σ qty × price in integer paise; a client's `total` is ignored. Responses give `total` in rupees.
+
+`GET /api/orders/:id` is open to the order's customer, its restaurant, its assigned rider and any admin; anyone else gets 403. One function, `canViewOrder`, decides this, so tracking and AI support can reuse it.
 
 ## Dispatch
 
