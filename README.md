@@ -94,7 +94,7 @@ Every error has the same shape, whatever went wrong:
 | 401 | No token or a bad one (`UNAUTHORIZED`), wrong email or password (`INVALID_CREDENTIALS`) |
 | 403 | Wrong role, or not your resource (`FORBIDDEN`); a change tried with the read-only admin (`READ_ONLY_ADMIN`) |
 | 404 | Not found (`NOT_FOUND`, `ORDER_NOT_FOUND`, `RESTAURANT_NOT_FOUND`) |
-| 409 | Conflict with the current state |
+| 409 | Conflict with the current state (`INVALID_TRANSITION`, `PAYMENT_PENDING`) |
 | 422 | Idempotency key reused with a different body (`IDEMPOTENCY_KEY_REUSED`) |
 | 429 | Rate limited |
 | 500 | Unexpected error (`INTERNAL_ERROR`): no internal details are returned |
@@ -108,3 +108,4 @@ Every error has the same shape, whatever went wrong:
 | Database schema | Wrote the Drizzle schema, the first migration, the test-database setup and tests proving Postgres refuses double offers, double acceptance and overload | Read and approved the plan, read the migration SQL and the constraint explanations, ran the migration and the tests |
 | Auth and test actors | Wrote JWT login, the role and ownership guards, the seeded test logins, `POST /api/eval/actors` and their tests | Chose a read-only public admin and status 200 for eval; read and approved the plan, logged in through /docs and ran the tests |
 | Creating and reading orders | Wrote `POST /api/orders` (idempotent with `ON CONFLICT DO NOTHING` and a request hash), `GET /api/orders/:id` with its visibility rule, and their tests (20 parallel creates give one order) | Chose the body rules: `restaurant_id` required with a `restaurantId` alias, defaults for the rest, 400 for a field that is sent but invalid; read and approved the plan |
+| Order state machine | Wrote the transition table, the one `transitionOrder` function (guarded UPDATE + event in one transaction), `POST /api/orders/:id/status`, the cancellation rules with lock order offers, orders, riders, the dispatch hook, and 70 tests (every legal move, all 23 illegal pairs, wrong roles, parallel cancels) | Reviewed the table before the code; decided admins may also cancel PLACED and ACCEPTED orders, and that the loser of a race gets 200 when the order already has the status it asked for |

@@ -49,14 +49,20 @@ Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an 
 | ACCEPTED | READY | restaurant | enqueues dispatch |
 | READY | PICKED_UP | assigned rider | `rider_id` is set |
 | PICKED_UP | DELIVERED | assigned rider | frees one unit of capacity |
-| PLACED, ACCEPTED | CANCELLED | customer or restaurant | |
+| PLACED, ACCEPTED | CANCELLED | customer, restaurant or admin | |
 | READY | CANCELLED | admin | releases the rider and cancels a live offer |
 
+This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs shows it from there. `POST /api/orders/:id/status` takes `{"status"}`. "Who" always means a party to this order: its customer, its restaurant, its assigned rider, or an admin (`canViewOrder`). The read-only admin can change nothing.
+
 - Rider assignment is a field (`rider_id`), not a status, so the five states stay as the brief wrote them.
+- **Check order**, first failure answers: not a party 403 `FORBIDDEN`; read-only admin 403 `READ_ONLY_ADMIN`; same status 200; restaurant asks ACCEPTED on PLACED 409 `PAYMENT_PENDING`; pair not in the table 409 `INVALID_TRANSITION`; wrong role for the move 403 `FORBIDDEN`.
 - A restaurant that sends ACCEPTED for an unpaid order gets 409 `PAYMENT_PENDING`. Once paid, it gets 200 and nothing changes.
 - Asking for the current status again returns 200 with no new event *(default)*. Any other illegal move returns 409 `INVALID_TRANSITION`.
-- The update includes `WHERE status = :from`, so two parallel transitions cannot both apply. Each success adds an `order_events` row in the same transaction.
-- A cancelled order that was paid is marked for refund (mock).
+- **One function changes every status:** `transitionOrder(tx, ...)`. Its UPDATE includes `WHERE status = :from`, so two parallel transitions cannot both apply, and it adds an `order_events` row in the same transaction. The webhook uses it too, with `actor_role` `payment`.
+- **The loser of a race** reads the order again. If the order now has the status it asked for (two parallel cancels), it gets 200 with no new event; otherwise 409 `INVALID_TRANSITION`.
+- **Cancelling a READY order** is one transaction in the lock order offers, orders, riders: cancel the PENDING offer, run the guarded UPDATE, then `active_load - 1` for an assigned rider. A delivery frees capacity the same way. `rider_id` stays on a cancelled order as history.
+- **Dispatch hook:** after a READY commit, `onOrderReady(orderId)` in `src/modules/dispatch/hooks.ts` runs. It queues `find-rider` (Prompt 7A).
+- A cancelled order that was paid is marked for refund (mock): `payment_status` becomes `REFUND_PENDING` in the same UPDATE.
 
 **Idempotent creation.** `Idempotency-Key` is required (missing or blank: 400). `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order: a second insert waits for the first to commit, then inserts nothing, and we read the winner's row. Each order stores `request_hash`, a SHA-256 of the request in normalized form (defaults filled in, alias resolved, unknown fields dropped). A repeat with the same hash returns the original order with the same 201 and the header `Idempotent-Replayed: true`; a different hash gives 422 `IDEMPOTENCY_KEY_REUSED`. Keys are per customer, so two customers may use the same key. The creation writes an `order_events` row (null → PLACED) in the same transaction.
 

@@ -4,6 +4,7 @@
 // only the restaurant is required, and every other field has a default. But a field that
 // IS sent must be valid: an empty items list or qty 0 is a 400, not silently replaced.
 import { z } from 'zod';
+import { orderStatus } from '../../db/schema.js';
 
 // Defaults used when the client leaves a field out. Prices are in rupees, like `total`.
 export const DEFAULT_ITEM = { name: 'Item', qty: 1, price: 100 } as const;
@@ -78,10 +79,17 @@ export const createOrderHeadersSchema = z
 
 export const orderIdParamsSchema = z.object({ id: z.uuid() });
 
+// The body the brief implies (docs/BRIEF.md, note U1). Unknown fields are ignored.
+export const changeStatusBodySchema = z
+  .object({
+    status: z.enum(orderStatus.enumValues).meta({ description: 'The status to move the order to.' }),
+  })
+  .meta({ examples: [{ status: 'READY' }] });
+
 export const orderResponseSchema = z
   .object({
     id: z.uuid(),
-    status: z.enum(['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']),
+    status: z.enum(orderStatus.enumValues),
     // Rupees. Stored as integer paise; 340.5 here is 34050 in the database.
     total: z.number(),
     items: z.array(z.object({ name: z.string(), qty: z.number().int(), price: z.number() })),

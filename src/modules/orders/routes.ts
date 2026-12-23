@@ -7,12 +7,14 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { errorResponseSchema } from '../../lib/errors.js';
 import { authenticate, requireRole } from '../auth/guards.js';
 import {
+  changeStatusBodySchema,
   createOrderBodySchema,
   createOrderHeadersSchema,
   orderIdParamsSchema,
   orderResponseSchema,
 } from './schemas.js';
-import { assertCanViewOrder, createOrder, formatOrder, getOrder } from './service.js';
+import { assertCanViewOrder, changeOrderStatus, createOrder, formatOrder, getOrder } from './service.js';
+import { transitionsAsMarkdown } from './transitions.js';
 
 export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
@@ -76,6 +78,39 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
     async (request) => {
       const order = await getOrder(request.params.id);
       assertCanViewOrder(request.user, order);
+      return formatOrder(order);
+    },
+  );
+
+  app.post(
+    '/:id/status',
+    {
+      onRequest: authenticate,
+      schema: {
+        summary: 'Change the status of an order',
+        description:
+          'Only the moves in this table are allowed, and only by a party to the order (its customer, ' +
+          'its restaurant, its assigned rider, or an admin). The read-only admin cannot change anything.\n\n' +
+          transitionsAsMarkdown() +
+          '\n\nAsking for the status the order already has returns 200 and changes nothing. ' +
+          'Any other move gives 409 INVALID_TRANSITION. A restaurant asking for ACCEPTED before payment ' +
+          'gets 409 PAYMENT_PENDING.',
+        tags: ['orders'],
+        security: [{ bearerAuth: [] }],
+        params: orderIdParamsSchema,
+        body: changeStatusBodySchema,
+        response: {
+          200: orderResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          404: errorResponseSchema,
+          409: errorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      const { order } = await changeOrderStatus(request.user, request.params.id, request.body.status);
       return formatOrder(order);
     },
   );

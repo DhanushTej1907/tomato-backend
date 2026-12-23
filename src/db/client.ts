@@ -13,6 +13,9 @@ export const db = drizzle(pool, { schema });
 
 export type Db = typeof db;
 
+/** The handle db.transaction() passes to its callback. Functions that must run inside a caller's transaction take one. */
+export type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
+
 /** Closes every pooled connection. Call once on shutdown, and at the end of a test file. */
 export async function closeDb(): Promise<void> {
   await pool.end();

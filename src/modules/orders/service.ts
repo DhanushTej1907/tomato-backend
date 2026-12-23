@@ -1,13 +1,16 @@
 // Creating and reading orders. Money is integer paise in here and rupees only in
 // formatOrder(), the one place that builds the JSON clients see.
 import { createHash } from 'node:crypto';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
-import { orderEvents, orders, restaurants } from '../../db/schema.js';
+import { offers, orderEvents, orders, restaurants, riders } from '../../db/schema.js';
 import { AppError } from '../../lib/errors.js';
 import { randomPointNear, type Point } from '../../lib/geo.js';
+import { assertCanWrite } from '../auth/guards.js';
 import type { AuthUser } from '../auth/tokens.js';
+import { onOrderReady } from '../dispatch/hooks.js';
 import { DEFAULT_DROP_KM, type CreateOrderBody, type OrderResponse } from './schemas.js';
+import { findTransition, transitionOrder, type OrderStatus } from './transitions.js';
 
 export type OrderRow = typeof orders.$inferSelect;
 
@@ -164,6 +167,111 @@ export function assertCanViewOrder(user: AuthUser, order: OrderRow): void {
   if (!canViewOrder(user, order)) {
     throw new AppError(403, 'FORBIDDEN', 'Not yours: you cannot see this order');
   }
+}
+
+/** Thrown inside the transaction when the order left `from` before our UPDATE; rolls it all back. */
+class OrderChangedMeanwhile extends Error {}
+
+export interface ChangeStatusResult {
+  order: OrderRow;
+  changed: boolean; // false: the order already had this status, nothing was written
+}
+
+/**
+ * POST /api/orders/:id/status. The checks run in this order, and the first that fails answers:
+ * not a party to the order 403, read-only admin 403, same status 200 (no change), unpaid
+ * order 409 PAYMENT_PENDING, move not in TRANSITIONS 409, wrong role for the move 403.
+ */
+export async function changeOrderStatus(
+  user: AuthUser,
+  orderId: string,
+  to: OrderStatus,
+): Promise<ChangeStatusResult> {
+  const order = await getOrder(orderId);
+  // First, so a stranger learns nothing about the order, not even its status.
+  assertCanViewOrder(user, order);
+  if (user.role === 'admin') assertCanWrite(user);
+
+  const from = order.status;
+  // Asking again for the status the order already has is a harmless retry.
+  if (from === to) return { order, changed: false };
+
+  if (to === 'ACCEPTED' && from === 'PLACED' && user.role === 'restaurant') {
+    throw new AppError(409, 'PAYMENT_PENDING', 'This order is not paid yet. It is accepted when the payment arrives.');
+  }
+
+  const transition = findTransition(from, to);
+  if (!transition) {
+    throw new AppError(409, 'INVALID_TRANSITION', `An order cannot go from ${from} to ${to}`, {
+      current_status: from,
+      requested_status: to,
+    });
+  }
+  if (!transition.who.includes(user.role)) {
+    throw new AppError(403, 'FORBIDDEN', `Only ${transition.who.join(' or ')} can move an order from ${from} to ${to}`);
+  }
+
+  // A READY order may have a live offer and an assigned rider to let go of.
+  const cancelWhileReady = from === 'READY' && to === 'CANCELLED';
+
+  let updated: OrderRow;
+  try {
+    updated = await db.transaction(async (tx) => {
+      // Locks are taken in the order offers, orders, riders, the same order as the accept
+      // transaction (CLAUDE.md rule 2). Two transactions that lock rows in the same order
+      // can wait for each other but never deadlock.
+
+      // 1. offers: a pending offer for a cancelled order must not be accepted. If a rider's
+      //    accept holds this offer row, we wait; once it commits the offer is ACCEPTED, this
+      //    matches nothing, and step 3 frees the rider the accept just assigned.
+      if (cancelWhileReady) {
+        await tx
+          .update(offers)
+          .set({ status: 'CANCELLED', respondedAt: sql`now()` })
+          .where(and(eq(offers.orderId, orderId), eq(offers.status, 'PENDING')));
+      }
+
+      // 2. orders: the guarded UPDATE and its order_events row.
+      const row = await transitionOrder(tx, {
+        orderId,
+        from,
+        to,
+        actor: { role: user.role, id: user.userId },
+      });
+      if (!row) throw new OrderChangedMeanwhile();
+
+      // 3. riders: give back the unit of capacity the accept took. rider_id stays on the
+      //    order as history; active_load is the real count.
+      if ((to === 'DELIVERED' || cancelWhileReady) && row.riderId) {
+        const freed = await tx
+          .update(riders)
+          .set({ activeLoad: sql`${riders.activeLoad} - 1` })
+          .where(and(eq(riders.id, row.riderId), gt(riders.activeLoad, 0)))
+          .returning({ id: riders.id });
+        if (freed.length === 0) {
+          // A rider with an order always has active_load >= 1. If not, stop rather than hide it.
+          throw new Error(`Rider ${row.riderId} has an order but active_load is 0`);
+        }
+      }
+      return row;
+    });
+  } catch (error) {
+    if (!(error instanceof OrderChangedMeanwhile)) throw error;
+    // Another request changed the order between our read and our UPDATE. If it moved the
+    // order where we wanted it (two parallel cancels), the answer is the same as for a
+    // retry: 200 and no change. Otherwise our move no longer applies.
+    const now = await getOrder(orderId);
+    if (now.status === to) return { order: now, changed: false };
+    throw new AppError(409, 'INVALID_TRANSITION', `An order cannot go from ${now.status} to ${to}`, {
+      current_status: now.status,
+      requested_status: to,
+    });
+  }
+
+  // After the commit, never inside it (CLAUDE.md rule 8).
+  if (to === 'READY') await onOrderReady(updated.id);
+
+  return { order: updated, changed: true };
 }
 
 const toRupees = (paise: number) => paise / 100;
