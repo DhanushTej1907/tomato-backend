@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: the server skeleton (health check, API docs, error format) and the database schema exist so far.
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), and the graders' `POST /api/eval/actors`.
 
 ## Prerequisites
 
@@ -19,6 +19,7 @@ Copy-Item .env.example .env    # once; then edit .env if needed
 docker compose up -d           # starts Postgres and Redis
 npm install                    # downloads the libraries in package.json
 npm run db:migrate             # creates or updates the tables in your local database
+npm run db:seed                # creates the test logins below (safe to repeat)
 npm run dev                    # starts the server, restarts on every save; Ctrl+C stops it
 ```
 
@@ -34,6 +35,26 @@ npm test
 
 If a setting in `.env` is missing or wrong, the server stops at startup and names it.
 
+## Test logins
+
+`npm run db:seed` creates one login per role. The password is public on purpose and protects nothing, so the admin login is **read-only**: it can see everything and change nothing.
+
+| Role | Email | Password |
+|---|---|---|
+| customer | `customer@tomato.test` | `tomato-demo-123` |
+| restaurant | `restaurant@tomato.test` | `tomato-demo-123` |
+| rider | `rider@tomato.test` | `tomato-demo-123` |
+| admin (read-only) | `admin@tomato.test` | `tomato-demo-123` |
+
+In http://localhost:3000/docs:
+1. Run `POST /api/auth/login` with one of these and copy `token`.
+2. Click **Authorize** and paste the token.
+3. Run `GET /api/auth/me` to see what your token says.
+
+Tokens last `JWT_EXPIRES_IN` (default 7 days).
+
+**Test actors for graders.** `POST /api/eval/actors` creates riders, restaurants and customers in bulk and returns a token for each. It needs no token, and it exists only when `EVAL_ENABLED=true`; otherwise it answers 404. Example body: `{"riders": 100, "restaurants": 5, "customers": 20, "near": {"lat": 12.97, "lng": 77.59}, "rider_capacity": 2}`. At most 500 riders, 200 restaurants and 500 customers per call.
+
 ## Scripts
 
 | Command | What it does |
@@ -45,7 +66,7 @@ If a setting in `.env` is missing or wrong, the server stops at startup and name
 | `npm test` | Run all tests once |
 | `npm run db:generate` | After editing `src/db/schema.ts`: write a new migration SQL file into `drizzle/` |
 | `npm run db:migrate` | Apply any migration the database (`DATABASE_URL`) has not had yet. Safe to repeat |
-| `npm run db:seed` | Seed test logins. Not working yet: arrives with auth |
+| `npm run db:seed` | Create or reset the test logins above. Safe to repeat |
 
 ## Error format
 
@@ -60,8 +81,8 @@ Every error has the same shape, whatever went wrong:
 | Status | Meaning |
 |---|---|
 | 400 | Bad input (`VALIDATION_ERROR`, `BAD_REQUEST`) |
-| 401 | No token or a bad one |
-| 403 | Wrong role, or not your resource |
+| 401 | No token or a bad one (`UNAUTHORIZED`), wrong email or password (`INVALID_CREDENTIALS`) |
+| 403 | Wrong role, or not your resource (`FORBIDDEN`); a change tried with the read-only admin (`READ_ONLY_ADMIN`) |
 | 404 | Not found (`NOT_FOUND`) |
 | 409 | Conflict with the current state |
 | 422 | Idempotency key reused with a different body |
@@ -75,3 +96,4 @@ Every error has the same shape, whatever went wrong:
 | Design and planning | Suggested the tech stack and hosting, and drafted the architecture and build plan | Chose Node.js and TypeScript, approved the stack and free hosting |
 | Backend skeleton | Wrote the server, settings check, error format, `/health`, `/docs` and the tests | Read and approved the plan, checked `/health` and `/docs` in the browser, ran all 15 tests |
 | Database schema | Wrote the Drizzle schema, the first migration, the test-database setup and tests proving Postgres refuses double offers, double acceptance and overload | Read and approved the plan, read the migration SQL and the constraint explanations, ran the migration and the tests |
+| Auth and test actors | Wrote JWT login, the role and ownership guards, the seeded test logins, `POST /api/eval/actors` and their tests | Chose a read-only public admin and status 200 for eval; read and approved the plan, logged in through /docs and ran the tests |

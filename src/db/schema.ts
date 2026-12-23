@@ -7,6 +7,7 @@
 // get past them, because Postgres itself refuses the row.
 import { sql } from 'drizzle-orm';
 import {
+  boolean,
   check,
   doublePrecision,
   index,
@@ -62,6 +63,9 @@ export const users = pgTable('users', {
   name: text('name').notNull(),
   email: text('email').notNull().unique('users_email_unique'),
   passwordHash: text('password_hash').notNull(),
+  // The public admin login in the README is read-only: it can look at everything but
+  // change nothing (see assertCanWrite in src/modules/auth/guards.ts).
+  readOnly: boolean('read_only').notNull().default(false),
   createdAt: createdAt(),
 });
 

@@ -18,6 +18,11 @@ const envSchema = z.object({
   TEST_REDIS_URL: z.url().optional(),
 
   JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
+  // How long a token stays valid, e.g. "7d" or "12h". Long enough to outlast a grading run.
+  JWT_EXPIRES_IN: z
+    .string()
+    .regex(/^\d+[smhd]$/, 'must look like 7d, 12h, 30m or 90s')
+    .default('7d'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1),
 
   // Only the exact text "true" turns this on. z.coerce.boolean() would be wrong here:

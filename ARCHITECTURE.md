@@ -27,6 +27,20 @@ flowchart LR
 
 HTTP handlers validate, write to Postgres and enqueue. The worker finds the nearest free rider and writes an offer that lasts 30 seconds. The rider who accepts must win a conditional update in Postgres.
 
+## Auth
+
+`POST /api/auth/login` checks the password with bcrypt and returns a JWT signed with `JWT_SECRET` (HS256 only), valid for `JWT_EXPIRES_IN` (default 7 days). The token carries `sub` (user id), `role`, `rider_id`, `restaurant_id` and `read_only`, so route checks need no database query:
+
+- `requireRole(...)`: no or bad token gives 401 `UNAUTHORIZED`; the wrong role gives 403 `FORBIDDEN`.
+- `assertOwnRider` / `assertOwnRestaurant`: an id in the URL that is not in the token gives 403.
+- `assertCanWrite`: the public test admin (`users.read_only`) can read everything but every admin write gives 403 `READ_ONLY_ADMIN`.
+
+Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an unknown email is still compared against a dummy hash, so neither the answer nor its timing reveals which emails exist.
+
+**Trade-off:** tokens are not looked up per request, so a token stays valid until it expires even if its user is removed. Fine for this contest; a larger system would add short expiry plus refresh tokens, or a revocation list.
+
+**Test actors.** `POST /api/eval/actors` (only when `EVAL_ENABLED=true`, otherwise the route does not exist and answers 404) creates new password-less users in one transaction with one multi-row INSERT per table, and returns 200 with a token each. It never creates an admin and never touches existing users. Restaurants are placed at random within 2 km of `near`; riders get a starting position in Redis with the location module (Prompt 6). Returned ids: rider id, restaurant id, and user id for customers.
+
 ## Order lifecycle
 
 | From | To | Who | Condition |
@@ -140,7 +154,7 @@ Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is
 
 | Table | Main columns | Protection |
 |---|---|---|
-| users | role, name, email, password_hash | unique email |
+| users | role, name, email, password_hash, read_only | unique email |
 | restaurants | owner_user_id, name, lat, lng, avg_prep_min | |
 | riders | user_id, capacity, active_load, status | `CHECK (active_load BETWEEN 0 AND capacity)`, `CHECK (capacity >= 1)`, one rider row per user |
 | orders | customer_id, restaurant_id, status, items, total_paise, payment_status, rider_id, batch_id, drop_lat, drop_lng, idempotency_key, request_hash, time of each status | UNIQUE (customer_id, idempotency_key), `CHECK (total_paise >= 0)`; indexes on status and rider_id |
@@ -170,6 +184,7 @@ Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispat
 | `GET /api/admin/delays` (extra) | admin |
 | `POST /api/eval/actors` | graders, only when `EVAL_ENABLED=true` |
 | `POST /api/auth/login` (extra) | anyone |
+| `GET /api/auth/me` (extra) | any valid token |
 | `GET /health`, `GET /docs` | public |
 
 ## Trade-offs

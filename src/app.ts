@@ -2,6 +2,7 @@
 // server.ts starts it on a port; tests call app.inject() and never open a port.
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyRequest } from 'fastify';
+import fastifyJwt from '@fastify/jwt';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
 import {
@@ -13,13 +14,21 @@ import {
 import { z } from 'zod';
 import { config } from './config.js';
 import { errorHandler, notFoundHandler } from './lib/errors.js';
+import { authRoutes } from './modules/auth/routes.js';
+import { formatUser } from './modules/auth/tokens.js';
+import { evalRoutes } from './modules/eval/routes.js';
 
 /** Hides the value of ?token=... so tokens never reach the logs (CLAUDE.md, "Security"). */
 function maskTokenInUrl(url: string): string {
   return url.replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]');
 }
 
-export async function buildApp() {
+export interface BuildAppOptions {
+  /** Whether POST /api/eval/actors exists. Defaults to EVAL_ENABLED; tests can override it. */
+  evalEnabled?: boolean;
+}
+
+export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOptions = {}) {
   const app = Fastify({
     // Render's proxy sits in front of us; trust its X-Forwarded-For so request.ip is the
     // real client, which the rate limiter will key on.
@@ -52,6 +61,16 @@ export async function buildApp() {
     reply.header('x-request-id', request.id);
   });
 
+  // JWTs signed and checked with JWT_SECRET (HMAC-SHA256). Only HS256 is accepted, so a
+  // token cannot pick a weaker algorithm for itself. formatUser turns the verified payload
+  // into request.user.
+  await app.register(fastifyJwt, {
+    secret: config.JWT_SECRET,
+    sign: { algorithm: 'HS256', expiresIn: config.JWT_EXPIRES_IN },
+    verify: { algorithms: ['HS256'] },
+    formatUser,
+  });
+
   // OpenAPI description built from every route's Zod schema, and a try-it page at /docs.
   // Registered before any route, so it sees them all.
   await app.register(fastifySwagger, {
@@ -59,8 +78,16 @@ export async function buildApp() {
       openapi: '3.1.0',
       info: {
         title: 'Tomato:Live dispatch API',
-        description: 'Food-delivery dispatch backend. Errors always look like {"error": {"code", "message", "details", "request_id"}}.',
+        description:
+          'Food-delivery dispatch backend. Errors always look like {"error": {"code", "message", "details", "request_id"}}. ' +
+          'Log in with POST /api/auth/login, then click Authorize and paste the token.',
         version: '0.1.0',
+      },
+      // Gives /docs its Authorize button. Routes that need a token list `bearerAuth`.
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' },
+        },
       },
     },
     transform: jsonSchemaTransform,
@@ -85,6 +112,11 @@ export async function buildApp() {
     },
     async () => ({ status: 'ok' as const, uptime_s: Math.floor(process.uptime()) }),
   );
+
+  await app.register(authRoutes, { prefix: '/api/auth' });
+  if (evalEnabled) {
+    await app.register(evalRoutes, { prefix: '/api/eval' });
+  }
 
   return app;
 }
