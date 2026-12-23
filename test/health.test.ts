@@ -30,6 +30,26 @@ describe('GET /health', () => {
     expect(res.headers['x-request-id']).toMatch(UUID);
   });
 
+  it('GET / redirects to /docs and is not listed in the OpenAPI document', async () => {
+    const res = await app.inject({ method: 'GET', url: '/' });
+
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe('/docs');
+    const spec = (await app.inject({ method: 'GET', url: '/docs/json' })).json();
+    expect(spec.paths['/']).toBeUndefined();
+  });
+
+  it('other unknown routes still give our 404 error format', async () => {
+    for (const url of ['/index.html', '/api', '/docsx']) {
+      const res = await app.inject({ method: 'GET', url });
+
+      expect(res.statusCode, url).toBe(404);
+      expect(res.json()).toEqual({
+        error: { code: 'NOT_FOUND', message: expect.any(String), details: null, request_id: res.headers['x-request-id'] },
+      });
+    }
+  });
+
   it('is listed in the OpenAPI document behind /docs', async () => {
     const res = await app.inject({ method: 'GET', url: '/docs/json' });
 

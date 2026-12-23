@@ -115,6 +115,10 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOp
     async () => ({ status: 'ok' as const, uptime_s: Math.floor(process.uptime()) }),
   );
 
+  // The bare live link opens the API docs instead of a 404. Hidden from /docs: it is a
+  // convenience, not part of the API.
+  app.get('/', { schema: { hide: true } }, async (_request, reply) => reply.redirect('/docs', 302));
+
   await app.register(authRoutes, { prefix: '/api/auth' });
   await app.register(orderRoutes, { prefix: '/api/orders' });
   // Its own plugin scope: it reads raw bytes instead of JSON, and only it does.

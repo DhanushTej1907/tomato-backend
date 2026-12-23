@@ -96,7 +96,7 @@ Tokens last `JWT_EXPIRES_IN` (default 7 days).
 
 ## Deployment
 
-Live: *(link added after the first deploy)*. API docs at `/docs`, health check at `/health`.
+Live: https://tomato-backend-ews6.onrender.com.
 
 It runs on Render (app), Neon (Postgres) and Upstash (Redis), all free tiers. [`render.yaml`](render.yaml) describes the service, and [DEPLOY.md](DEPLOY.md) gives the setup step by step. Each deploy runs the migrations and the test-login seed before it starts the server.
 
