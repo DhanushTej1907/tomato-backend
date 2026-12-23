@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, and idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`) and the signed payment webhook (`POST /api/payments/webhook`).
 
 ## Orders
 
@@ -14,6 +14,20 @@ Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECT
 ```
 
 Prices and `total` are in rupees; the server computes `total`. The defaults for left-out fields are in [ARCHITECTURE.md](ARCHITECTURE.md), "Order body".
+
+## Payments
+
+A new order is PLACED. It becomes ACCEPTED when the payment provider calls `POST /api/payments/webhook` with a signed `payment.succeeded` event whose `amount` (rupees) equals the order's `total`. The signature is an HMAC of the exact body bytes with `PAYMENT_WEBHOOK_SECRET`; a bad or older-than-300-s signature gets 400 `INVALID_SIGNATURE`, and a repeated event id gets 200 `{"duplicate": true}` with no change. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Payments webhook".
+
+`scripts/pay.ts` plays the provider. With `npm run dev` running in another window:
+
+```powershell
+npm run pay -- <order_id> <amount_rupees>                      # pay an order
+npm run pay -- <order_id> <amount_rupees> --event-id evt_abc   # send the same event again
+npm run pay -- <order_id> <amount_rupees> --url https://example.onrender.com   # another server
+```
+
+It reads the secret from `.env`, so to pay on another server `.env` must hold that server's secret.
 
 ## Prerequisites
 
@@ -77,6 +91,7 @@ Tokens last `JWT_EXPIRES_IN` (default 7 days).
 | `npm run db:generate` | After editing `src/db/schema.ts`: write a new migration SQL file into `drizzle/` |
 | `npm run db:migrate` | Apply any migration the database (`DATABASE_URL`) has not had yet. Safe to repeat |
 | `npm run db:seed` | Create or reset the test logins above. Safe to repeat |
+| `npm run pay -- <order_id> <amount>` | Mock payment provider: sign and send a payment webhook (see "Payments") |
 
 ## Error format
 
@@ -90,7 +105,7 @@ Every error has the same shape, whatever went wrong:
 
 | Status | Meaning |
 |---|---|
-| 400 | Bad input (`VALIDATION_ERROR`, `BAD_REQUEST`) |
+| 400 | Bad input (`VALIDATION_ERROR`, `BAD_REQUEST`); a webhook with a bad signature (`INVALID_SIGNATURE`) |
 | 401 | No token or a bad one (`UNAUTHORIZED`), wrong email or password (`INVALID_CREDENTIALS`) |
 | 403 | Wrong role, or not your resource (`FORBIDDEN`); a change tried with the read-only admin (`READ_ONLY_ADMIN`) |
 | 404 | Not found (`NOT_FOUND`, `ORDER_NOT_FOUND`, `RESTAURANT_NOT_FOUND`) |
@@ -109,3 +124,4 @@ Every error has the same shape, whatever went wrong:
 | Auth and test actors | Wrote JWT login, the role and ownership guards, the seeded test logins, `POST /api/eval/actors` and their tests | Chose a read-only public admin and status 200 for eval; read and approved the plan, logged in through /docs and ran the tests |
 | Creating and reading orders | Wrote `POST /api/orders` (idempotent with `ON CONFLICT DO NOTHING` and a request hash), `GET /api/orders/:id` with its visibility rule, and their tests (20 parallel creates give one order) | Chose the body rules: `restaurant_id` required with a `restaurantId` alias, defaults for the rest, 400 for a field that is sent but invalid; read and approved the plan |
 | Order state machine | Wrote the transition table, the one `transitionOrder` function (guarded UPDATE + event in one transaction), `POST /api/orders/:id/status`, the cancellation rules with lock order offers, orders, riders, the dispatch hook, and 70 tests (every legal move, all 23 illegal pairs, wrong roles, parallel cancels) | Reviewed the table before the code; decided admins may also cancel PLACED and ACCEPTED orders, and that the loser of a race gets 200 when the order already has the status it asked for |
+| Payment webhook | Wrote `POST /api/payments/webhook` (raw body for that route only, HMAC check with `timingSafeEqual`, 300 s window, event id recorded once with `ON CONFLICT DO NOTHING`), the `applySuccessfulPayment` policy function, the `scripts/pay.ts` mock provider and 24 tests (forged, stale and replayed events, 10 parallel copies, wrong amount, unknown order) | Chose 400 for every signature failure and 200 with a `result` field for verified events that cannot accept the order; added the rule that a correct payment for a cancelled order is marked `REFUND_PENDING`; read and approved the plan |

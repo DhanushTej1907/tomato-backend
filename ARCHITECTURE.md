@@ -141,12 +141,19 @@ It is recomputed on every ping of the assigned rider and is at least 1 minute un
 
 ## Payments webhook
 
-1. Keep the raw body, because the signature covers the exact bytes.
-2. Parse `X-Signature: t=...,v1=...`. Missing or malformed: 400 `INVALID_SIGNATURE`.
-3. Reject a timestamp more than 300 s from now.
+`src/modules/payments`. No JWT: the signature proves the sender.
+
+1. Keep the raw body, because the signature covers the exact bytes. Only this route's plugin swaps the JSON parser for a raw-bytes one; every other route still gets parsed JSON.
+2. Parse `X-Signature: t=...,v1=...` (several `v1` values are allowed; any one may match).
+3. Reject a timestamp more than 300 s from the server clock, in either direction.
 4. Compare HMAC-SHA256 of `<t>.<raw body>` with `timingSafeEqual`.
-5. In one transaction, insert the event id into `payment_events`. If it exists, return 200 `{"duplicate": true}` and change nothing.
-6. If the amount equals the order total, mark it paid and move PLACED to ACCEPTED. A wrong amount is recorded and does not accept the order.
+   Every failure in steps 2 to 4 is 400 `INVALID_SIGNATURE` with `details.reason`: `missing`, `malformed`, `timestamp_out_of_range` or `mismatch`. Only then is the body parsed (bad JSON 400 `BAD_REQUEST`, wrong shape 400 `VALIDATION_ERROR`).
+5. In one transaction, `INSERT ... ON CONFLICT DO NOTHING` the event id into `payment_events`. If it exists, return 200 `{"duplicate": true}` and change nothing. Parallel copies wait for the first insert to commit, then insert nothing.
+6. Lock the order row (`SELECT ... FOR UPDATE`), so a cancel cannot slip in between the checks and the update. If the amount (rupees) equals the order total and the order is PLACED, `applySuccessfulPayment` (`policy.ts`, the *(default)* decision) moves it to ACCEPTED through `transitionOrder` and marks it PAID.
+
+Every verified event is recorded and answered 200 `{"received", "duplicate", "result", "order_status"}`, because a provider retries anything that is not 2xx. `result` says what happened: `ORDER_ACCEPTED`, `AMOUNT_MISMATCH` (order not accepted), `ORDER_NOT_FOUND`, `ORDER_NOT_PLACED` (already past PLACED, nothing changes), `ORDER_CANCELLED_REFUND_PENDING` (correct payment for a cancelled order: `payment_status` becomes `REFUND_PENDING`, the order stays CANCELLED) or `IGNORED_TYPE` (not `payment.succeeded`).
+
+`scripts/pay.ts` is the mock provider: `npm run pay -- <order_id> <amount_rupees>` signs and sends an event with `PAYMENT_WEBHOOK_SECRET`.
 
 ## AI support
 
