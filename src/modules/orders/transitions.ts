@@ -3,7 +3,7 @@
 // Every status change in the codebase goes through transitionOrder() (CLAUDE.md rule 7):
 // the HTTP endpoint, the payment webhook (Prompt 4) and anything later. So the table below
 // is the whole truth about what can happen to an order.
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import type { Tx } from '../../db/client.js';
 import { orderEvents, orders, orderStatus } from '../../db/schema.js';
@@ -64,8 +64,9 @@ export const TRANSITIONS: Transition[] = [
   {
     from: 'READY',
     to: 'CANCELLED',
-    who: ['admin'],
-    condition: 'admin only; cancels a pending offer and frees the assigned rider',
+    who: ['restaurant', 'admin'],
+    condition:
+      'admin; or its restaurant while no rider is assigned (rider_id IS NULL). Cancels a pending offer and frees the assigned rider',
   },
 ];
 
@@ -95,6 +96,8 @@ export interface TransitionArgs {
   to: OrderStatus;
   actor: { role: Actor; id: string | null };
   meta?: Record<string, unknown>;
+  /** Also require rider_id IS NULL, inside the same guarded UPDATE (a restaurant cancelling a READY order). */
+  requireNoRider?: boolean;
 }
 
 type OrderRow = typeof orders.$inferSelect;
@@ -104,10 +107,10 @@ type OrderRow = typeof orders.$inferSelect;
  * the order was not in `from` any more (someone else changed it first).
  *
  * It takes the caller's transaction instead of opening its own, so a caller can lock offers
- * before it and riders after it, all in one commit (lock order: offers, orders, riders).
+ * before it and riders after it, all in one commit (lock order: order lock, offers, orders, riders).
  */
 export async function transitionOrder(tx: Tx, args: TransitionArgs): Promise<OrderRow | null> {
-  const { orderId, from, to, actor, meta = {} } = args;
+  const { orderId, from, to, actor, meta = {}, requireNoRider = false } = args;
   if (to === 'PLACED' || !findTransition(from, to)) {
     // A bug in our own code, never a client mistake: the endpoint checks the table first.
     throw new Error(`transitionOrder: ${from} -> ${to} is not in TRANSITIONS`);
@@ -130,7 +133,9 @@ export async function transitionOrder(tx: Tx, args: TransitionArgs): Promise<Ord
   const [updated] = await tx
     .update(orders)
     .set(set)
-    .where(and(eq(orders.id, orderId), eq(orders.status, from)))
+    // requireNoRider is checked here, in the same statement, not by an earlier read: an
+    // accept committing a rider a moment before cannot slip in between check and change.
+    .where(and(eq(orders.id, orderId), eq(orders.status, from), requireNoRider ? isNull(orders.riderId) : undefined))
     .returning();
   if (!updated) return null;
 

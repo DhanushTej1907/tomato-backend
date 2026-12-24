@@ -110,6 +110,9 @@ const readRider = async (id: string) => (await db.select().from(riders).where(eq
 const httpTransitions = TRANSITIONS.filter((t) => !t.who.includes('payment'));
 // A rider can only see (and so only move) an order assigned to them.
 const needsRider = (status: OrderStatus) => status === 'READY' || status === 'PICKED_UP';
+// A restaurant may cancel a READY order only while no rider has it.
+const fixtureHasRider = (t: { from: OrderStatus; to: OrderStatus }, role: Role) =>
+  needsRider(t.from) && !(t.from === 'READY' && t.to === 'CANCELLED' && role === 'restaurant');
 
 describe('the transition table', () => {
   it('has 7 moves, none out of DELIVERED or CANCELLED and none back to PLACED', () => {
@@ -125,7 +128,7 @@ describe('POST /api/orders/:id/status: legal moves', () => {
   for (const t of httpTransitions) {
     for (const role of t.who as Role[]) {
       it(`${t.from} -> ${t.to} by ${role}`, async () => {
-        const { order, tokens, userIds } = await orderAt(t.from, { withRider: needsRider(t.from) });
+        const { order, tokens, userIds } = await orderAt(t.from, { withRider: fixtureHasRider(t, role) });
 
         // An unknown field is ignored, not refused.
         const res = await postStatus(tokens[role], order.id, { status: t.to, note: 'extra field' });
@@ -197,6 +200,56 @@ describe('POST /api/orders/:id/status: legal moves', () => {
     expect(res.statusCode).toBe(200);
     expect((await readRider(rider.id)).activeLoad).toBe(0);
     expect((await readOrder(order.id)).riderId).toBe(rider.id);
+  });
+
+  it('restaurant cancelling an unassigned READY order cancels its pending offer', async () => {
+    const { order, tokens } = await orderAt('READY');
+    const offeredRider = await insertRider();
+    const offer = await insertOffer({ orderId: order.id, riderId: offeredRider.id });
+
+    const res = await postStatus(tokens.restaurant, order.id, { status: 'CANCELLED' });
+
+    expect(res.statusCode, res.body).toBe(200);
+    const [offerRow] = await db.select().from(offers).where(eq(offers.id, offer.id));
+    expect(offerRow!.status).toBe('CANCELLED');
+    expect((await readRider(offeredRider.id)).activeLoad).toBe(0);
+  });
+
+  it('restaurant cannot cancel a READY order a rider already has: 409 RIDER_ALREADY_ASSIGNED, nothing changes', async () => {
+    const { order, rider, tokens } = await orderAt('READY', { withRider: true });
+
+    const res = await postStatus(tokens.restaurant, order.id, { status: 'CANCELLED' });
+
+    expect(res.statusCode).toBe(409);
+    expect(res.json().error.code).toBe('RIDER_ALREADY_ASSIGNED');
+    const row = await readOrder(order.id);
+    expect(row.status).toBe('READY');
+    expect(row.riderId).toBe(rider.id);
+    expect((await readRider(rider.id)).activeLoad).toBe(1);
+    expect(await readEvents(order.id)).toHaveLength(0);
+  });
+
+  it('restaurant cancel loses to a rider assigned after its read: the guard is in the UPDATE itself', async () => {
+    const { order, rider, tokens } = await orderAt('READY');
+    // Assign the rider while the restaurant's cancel waits for the order lock, i.e. after
+    // the service has already read the order without a rider.
+    const blocker = await pool.connect();
+    try {
+      await blocker.query('BEGIN');
+      await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [order.id]);
+      const pending = postStatus(tokens.restaurant, order.id, { status: 'CANCELLED' });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await blocker.query('UPDATE riders SET active_load = 1 WHERE id = $1', [rider.id]);
+      await blocker.query('UPDATE orders SET rider_id = $1 WHERE id = $2', [rider.id, order.id]);
+      await blocker.query('COMMIT');
+
+      const res = await pending;
+      expect(res.statusCode, res.body).toBe(409);
+      expect(res.json().error.code).toBe('RIDER_ALREADY_ASSIGNED');
+      expect((await readOrder(order.id)).status).toBe('READY');
+    } finally {
+      blocker.release();
+    }
   });
 
   it('only calls the dispatch hook for READY', async () => {
@@ -442,6 +495,6 @@ describe('order status in /docs', () => {
     const route = spec.paths['/api/orders/{id}/status'].post;
 
     expect(route.requestBody.content['application/json'].example).toEqual({ status: 'READY' });
-    expect(route.description).toContain('| READY | CANCELLED | admin |');
+    expect(route.description).toContain('| READY | CANCELLED | restaurant, admin |');
   });
 });

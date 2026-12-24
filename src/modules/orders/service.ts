@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
+import { lockOrder } from '../../db/locks.js';
 import { offers, orderEvents, orders, restaurants, riders } from '../../db/schema.js';
 import { AppError } from '../../lib/errors.js';
 import { randomPointNear, type Point } from '../../lib/geo.js';
@@ -169,7 +170,7 @@ export function assertCanViewOrder(user: AuthUser, order: OrderRow): void {
   }
 }
 
-/** Thrown inside the transaction when the order left `from` before our UPDATE; rolls it all back. */
+/** Thrown inside the transaction when our guarded UPDATE matched nothing (status changed, or a rider was assigned); rolls it all back. */
 class OrderChangedMeanwhile extends Error {}
 
 export interface ChangeStatusResult {
@@ -213,13 +214,22 @@ export async function changeOrderStatus(
 
   // A READY order may have a live offer and an assigned rider to let go of.
   const cancelWhileReady = from === 'READY' && to === 'CANCELLED';
+  // A restaurant may cancel a READY order only while no rider has it. Checked by the
+  // guarded UPDATE itself (transitionOrder), not by reading `order` above, which may be stale.
+  const requireNoRider = cancelWhileReady && user.role === 'restaurant';
 
   let updated: OrderRow;
   try {
     updated = await db.transaction(async (tx) => {
-      // Locks are taken in the order offers, orders, riders, the same order as the accept
-      // transaction (CLAUDE.md rule 2). Two transactions that lock rows in the same order
-      // can wait for each other but never deadlock.
+      // Locks are taken in the order (order lock,) offers, orders, riders, the same order
+      // as the accept transaction (CLAUDE.md rule 2). Two transactions that lock rows in
+      // the same order can wait for each other but never deadlock.
+
+      // 0. The order lock, first of all. The dispatch worker takes it too before inserting
+      //    an offer (dispatch/offers.ts, createOffer). Without it, the worker could insert
+      //    an offer after step 1 ran (step 1 cannot see an uncommitted insert) and commit
+      //    before step 2, leaving a PENDING offer on a cancelled order.
+      if (cancelWhileReady) await lockOrder(tx, orderId);
 
       // 1. offers: a pending offer for a cancelled order must not be accepted. If a rider's
       //    accept holds this offer row, we wait; once it commits the offer is ACCEPTED, this
@@ -237,6 +247,7 @@ export async function changeOrderStatus(
         from,
         to,
         actor: { role: user.role, id: user.userId },
+        requireNoRider,
       });
       if (!row) throw new OrderChangedMeanwhile();
 
@@ -262,6 +273,11 @@ export async function changeOrderStatus(
     // retry: 200 and no change. Otherwise our move no longer applies.
     const now = await getOrder(orderId);
     if (now.status === to) return { order: now, changed: false };
+    if (requireNoRider && now.status === 'READY' && now.riderId) {
+      throw new AppError(409, 'RIDER_ALREADY_ASSIGNED', 'A rider already has this order; only an admin can cancel it now', {
+        current_status: now.status,
+      });
+    }
     throw new AppError(409, 'INVALID_TRANSITION', `An order cannot go from ${now.status} to ${to}`, {
       current_status: now.status,
       requested_status: to,

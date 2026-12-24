@@ -94,7 +94,8 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
           transitionsAsMarkdown() +
           '\n\nAsking for the status the order already has returns 200 and changes nothing. ' +
           'Any other move gives 409 INVALID_TRANSITION. A restaurant asking for ACCEPTED before payment ' +
-          'gets 409 PAYMENT_PENDING.',
+          'gets 409 PAYMENT_PENDING. A restaurant cancelling a READY order that a rider already has ' +
+          'gets 409 RIDER_ALREADY_ASSIGNED (only an admin can cancel it then).',
         tags: ['orders'],
         security: [{ bearerAuth: [] }],
         params: orderIdParamsSchema,
