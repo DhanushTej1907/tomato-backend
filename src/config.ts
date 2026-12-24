@@ -43,6 +43,14 @@ const envSchema = z.object({
     .default('3,5,8')
     .transform((text) => text.split(',').map((part) => Number(part.trim())))
     .pipe(z.array(z.number().positive()).min(1)),
+  // Seconds to wait before searching again when nobody is free: "5,10,20,30" means retry
+  // after 5, 10 and 20 s (widening the radius each time), then every 30 s in a new round.
+  // Decimals are allowed so tests can run the whole schedule in about a second.
+  DISPATCH_RETRY_SECONDS: z
+    .string()
+    .default('5,10,20,30')
+    .transform((text) => text.split(',').map((part) => Number(part.trim())))
+    .pipe(z.array(z.number().positive()).min(1)),
 
   RATE_LIMIT_LOCATION: positiveInt.default(60),
   RATE_LIMIT_ORDERS: positiveInt.default(300),

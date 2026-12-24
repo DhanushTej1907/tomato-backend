@@ -1,7 +1,7 @@
 // Small helpers that insert a row with sensible defaults, so a test only spells out the
 // fields it cares about. They write straight to the database, without any API or rules.
 import { randomUUID } from 'node:crypto';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../../src/db/client.js';
 import { offers, orders, restaurants, riders, users } from '../../src/db/schema.js';
 
@@ -69,7 +69,12 @@ export async function insertOrder(fields: Partial<typeof orders.$inferInsert> = 
 
 /** Inserts an offer. Needs an order id and a rider id; expires 30 s from the database's now(). */
 export async function insertOffer(
-  fields: Partial<typeof offers.$inferInsert> & { orderId: string; riderId: string },
+  fields: Omit<Partial<typeof offers.$inferInsert>, 'expiresAt'> & {
+    orderId: string;
+    riderId: string;
+    // A Date, or SQL such as now() - interval '1 second' to use the database clock.
+    expiresAt?: Date | SQL;
+  },
 ): Promise<OfferRow> {
   const [row] = await db
     .insert(offers)

@@ -50,18 +50,19 @@ Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an 
 | READY | PICKED_UP | assigned rider | `rider_id` is set |
 | PICKED_UP | DELIVERED | assigned rider | frees one unit of capacity |
 | PLACED, ACCEPTED | CANCELLED | customer, restaurant or admin | |
-| READY | CANCELLED | admin | releases the rider and cancels a live offer |
+| READY | CANCELLED | admin; or its restaurant while no rider is assigned | releases the rider and cancels a live offer |
 
 This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs shows it from there. `POST /api/orders/:id/status` takes `{"status"}`. "Who" always means a party to this order: its customer, its restaurant, its assigned rider, or an admin (`canViewOrder`). The read-only admin can change nothing.
 
 - Rider assignment is a field (`rider_id`), not a status, so the five states stay as the brief wrote them.
-- **Check order**, first failure answers: not a party 403 `FORBIDDEN`; read-only admin 403 `READ_ONLY_ADMIN`; same status 200; restaurant asks ACCEPTED on PLACED 409 `PAYMENT_PENDING`; pair not in the table 409 `INVALID_TRANSITION`; wrong role for the move 403 `FORBIDDEN`.
+- **Check order**, first failure answers: not a party 403 `FORBIDDEN`; read-only admin 403 `READ_ONLY_ADMIN`; same status 200; restaurant asks ACCEPTED on PLACED 409 `PAYMENT_PENDING`; pair not in the table 409 `INVALID_TRANSITION`; wrong role for the move 403 `FORBIDDEN`; restaurant cancelling a READY order a rider already has 409 `RIDER_ALREADY_ASSIGNED`.
 - A restaurant that sends ACCEPTED for an unpaid order gets 409 `PAYMENT_PENDING`. Once paid, it gets 200 and nothing changes.
 - Asking for the current status again returns 200 with no new event *(default)*. Any other illegal move returns 409 `INVALID_TRANSITION`.
 - **One function changes every status:** `transitionOrder(tx, ...)`. Its UPDATE includes `WHERE status = :from`, so two parallel transitions cannot both apply, and it adds an `order_events` row in the same transaction. The webhook uses it too, with `actor_role` `payment`.
 - **The loser of a race** reads the order again. If the order now has the status it asked for (two parallel cancels), it gets 200 with no new event; otherwise 409 `INVALID_TRANSITION`.
-- **Cancelling a READY order** is one transaction in the lock order offers, orders, riders: cancel the PENDING offer, run the guarded UPDATE, then `active_load - 1` for an assigned rider. A delivery frees capacity the same way. `rider_id` stays on a cancelled order as history.
-- **Dispatch hook:** after a READY commit, `onOrderReady(orderId)` in `src/modules/dispatch/hooks.ts` runs. It queues `find-rider` (Prompt 7A).
+- **Cancelling a READY order** is one transaction in the lock order *order lock, offers, orders, riders*: take the order lock (`lockOrder`, see "Dispatch"), cancel the PENDING offer, run the guarded UPDATE, then `active_load - 1` for an assigned rider. A delivery frees capacity the same way. `rider_id` stays on a cancelled order as history.
+- **A restaurant's READY cancel** adds `AND rider_id IS NULL` to the guarded UPDATE itself (`requireNoRider` in `transitionOrder`), not to an earlier read, so an accept committing a rider a moment before cannot slip in between. Zero rows with a rider on the order: 409 `RIDER_ALREADY_ASSIGNED`; only an admin can cancel it then.
+- **Dispatch hook:** after a READY commit, `onOrderReady(orderId)` in `src/modules/dispatch/hooks.ts` queues `find-rider`. It never throws and waits at most 2 s, so the status change succeeds even if Redis is down; the reconciler queues the order later.
 - A cancelled order that was paid is marked for refund (mock): `payment_status` becomes `REFUND_PENDING` in the same UPDATE.
 
 **Idempotent creation.** `Idempotency-Key` is required (missing or blank: 400). `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order: a second insert waits for the first to commit, then inserts nothing, and we read the winner's row. Each order stores `request_hash`, a SHA-256 of the request in normalized form (defaults filled in, alias resolved, unknown fields dropped). A repeat with the same hash returns the original order with the same 201 and the header `Idempotent-Replayed: true`; a different hash gives 422 `IDEMPOTENCY_KEY_REUSED`. Keys are per customer, so two customers may use the same key. The creation writes an `order_events` row (null → PLACED) in the same transaction.
@@ -76,16 +77,32 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 
 ## Dispatch
 
-1. The restaurant marks the order READY. After the commit, a `find-rider` job is queued.
-2. The worker takes a short Redis lock on the order and reloads it. It stops if the order is not READY, has a rider, or has a pending offer.
-3. `GEOSEARCH` lists riders within 3 km, nearest first.
-4. It drops riders who are silent for 60 s, full, holding another pending offer, or already asked in this round.
-5. It scores the rest and inserts a PENDING offer with `expires_at = now() + 30 s`, then queues an `offer-timeout` job.
-6. On expiry or decline, the offer is closed and `find-rider` is queued again for the next rider.
+`src/queue/` holds everything BullMQ-specific (one queue, `dispatch`, with jobs `find-rider` and `offer-timeout`), so it can be replaced. `src/modules/dispatch/` holds the decisions. The worker runs in the API process, 5 jobs at a time.
 
-**Nobody available.** Retry after 5, 10 and 20 s while widening the radius to 5 and then 8 km. Then flag the order `NO_RIDER_AVAILABLE` for ops and keep retrying every 30 s with a new round, in which riders asked before may be asked again. A delivery that frees capacity also triggers a search. An order is never abandoned.
+1. The restaurant marks the order READY. After the commit, `onOrderReady` queues `find-rider {orderId, round: 1, attempt: 0}` and records it in memory as the order's current search (`searches.ts`).
+2. The worker stops if the job is no longer the order's current search (`SUPERSEDED`), or if the order is not READY, has a rider, or has a PENDING offer.
+3. `findNearby` lists online riders around the restaurant, nearest first. The radius is 3, 5, then 8 km by attempt in round 1, and always 8 km from round 2 on (`radiusKmFor`), so it never shrinks.
+4. One Postgres query keeps riders who are ACTIVE, below capacity, hold no PENDING offer and were not asked about this order in this round. The order is kept, so the score is distance (batching changes this).
+5. `createOffer` is one transaction: the **order lock** (`pg_advisory_xact_lock` on the order id), INSERT the PENDING offer with `expires_at = now() + 30 s`, then re-read the order (still READY, no rider) or roll back. `23505` on the per-rider index means "try the next rider"; on the per-order index, "already offered". After the commit an `offer-timeout` job is queued for 30 s + 250 ms.
+6. `offer-timeout` expires the offer only if `expires_at <= now()` by the database clock; if it ran early it re-queues itself for the time left. After expiry it queues `find-rider` with the same round and attempt, so the rider who let it lapse is skipped and the radius stays as wide.
 
-**Startup.** A reconciler re-queues READY orders that have no rider and no live offer, and expires overdue offers.
+**Nobody available.** `DISPATCH_RETRY_SECONDS` (default `5,10,20,30`): retry after 5, 10 and 20 s while the radius widens, then log `NO_RIDER_AVAILABLE` for ops and retry every 30 s, each time in a new round in which riders asked before may be asked again. A delivery that frees capacity also triggers a search (Prompt 7B). An order is never abandoned.
+
+**Every decision is logged** with the order id, the reason, and the rider, round and attempt when known (`OFFERED`, `RIDER_BUSY`, `NO_RIDER_RETRY`, `PARKED_RIDERS_IDLE`, `OFFER_EXPIRED`, ...).
+
+**Job ids and options.** Ids are `find-rider-<orderId>-<uuid>` and `offer-timeout-<offerId>-<uuid>`: fresh every time (BullMQ ignores a reused id), no `:`. Jobs are deleted when they complete or fail, and get 3 attempts 1 s and 2 s apart. Worker: `drainDelay` 60 s, `stalledInterval` 5 min. BullMQ has its own ioredis clients with `maxRetriesPerRequest: null` and no `commandTimeout`; it shares our ioredis 6 install.
+
+**No Redis lock.** An earlier design had `lock:dispatch:<orderId>`. The in-memory current-search check already stops duplicate work in one process, and the unique indexes stop duplicate offers whatever happens, so the lock would only cost 2 commands per job.
+
+**The cancel race.** A cancel's `UPDATE offers ... WHERE status = 'PENDING'` cannot see an offer another transaction inserted but has not committed. Without a lock, the worker could insert after that UPDATE and commit before the cancel's order UPDATE, leaving a PENDING offer on a cancelled order. The order lock, taken first by exactly these two transactions, makes them take turns: either the worker's re-read sees CANCELLED, or the cancel's offer UPDATE sees the committed offer. Taken first, it keeps a single lock order (order lock, offers, orders, riders), so no deadlock. `GET /api/riders/:id/offers` also shows an offer only while its order is READY with no rider, and the accept checks the order too.
+
+**Reconciler** (`reconcileOnce`), the safety net for jobs Redis loses. It runs at startup, every 30 s while riders are active, and at once when pings return. It expires offers more than 5 s overdue, then queues `find-rider` for every READY order with no rider and no PENDING offer, in round *highest round so far + 1*, so riders asked before (even before a restart) can be asked again. It skips an order whose search was queued in the last 60 s (it is waiting for a retry); a failed or timed-out add clears that mark, so the next run queues the order at once. A run stops at its first failed add, because Redis is down.
+
+**Idle mode.** When no rider has pinged for 75 s (the same in-memory check as the sweeper), every rider is offline: retries stop (`PARKED_RIDERS_IDLE`), the 30 s reconciler skips its run (no Postgres query, so Neon can sleep) and the worker is paused (no blocking polls, so Upstash sees almost nothing). The first ping emits `ridersReturned` (`src/events.ts`): the worker resumes and the reconciler queues every waiting order.
+
+**Redis down.** The server still starts and `/health` answers: nothing at startup waits for Redis, and ioredis keeps reconnecting. A READY change still succeeds (the add gives up after 2 s). When Redis returns, rider pings succeed again, `ridersReturned` fires and the reconciler catches up. On shutdown, `worker.close()` gets 3 s if Redis is unreachable, since no job can run without it.
+
+**Shutdown order:** sweeper, then HTTP (in-flight requests may still queue), then the worker (running jobs finish), then the queue and Redis, then Postgres.
 
 ### Preventing double assignment
 
@@ -113,7 +130,7 @@ Parallel attempts on one row wait for each other. The first commits; the next re
 - `offers`: unique `(order_id) WHERE status = 'PENDING'`, unique `(order_id) WHERE status = 'ACCEPTED'`, unique `(rider_id) WHERE status = 'PENDING'`
 - `riders`: `CHECK (active_load BETWEEN 0 AND capacity)`
 
-The Redis lock only avoids wasted work. If Redis is wrong or slow, no order is assigned twice.
+Redis only helps: it finds nearby riders and holds the jobs. If Redis is wrong, slow or empty, no order is assigned twice.
 
 ### A rider accepts after the timeout
 
@@ -197,7 +214,7 @@ Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is
 
 Enums, which Postgres enforces: `user_role` customer, restaurant, rider, admin. `order_status` PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED. `offer_status` PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED. `payment_status` PENDING, PAID, REFUND_PENDING. `rider_status` ACTIVE, INACTIVE. `order_events.actor_role` is plain text, so it can also be `system` or `payment`.
 
-Redis keys: `riders:geo`, `riders:seen`, `lock:dispatch:<orderId>`, `bull:dispatch:*`.
+Redis keys: `riders:geo`, `riders:seen`, `bull:dispatch:*`.
 
 ## API
 
@@ -236,6 +253,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 |---|---|---|---|
 | One process for API, worker and SSE | free, simple to deploy | they share CPU and restart together | split the worker out |
 | Postgres guards, not a Redis lock, for correctness | safe if Redis fails | a short row lock per accept | same design |
+| Current search per order kept in memory | no Redis commands | a second instance would not see it (only wasted work, never a double offer) | keep it in Redis |
 | One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
 | SSE hub and rate limits in memory | no Redis commands spent | one instance only | Redis pub/sub and shared counters |
 | BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |

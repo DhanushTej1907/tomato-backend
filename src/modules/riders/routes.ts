@@ -1,9 +1,11 @@
-// HTTP only: check the token, validate, call the location store, answer.
-// The offers routes (Prompts 7A and 7B) join this file.
+// HTTP only: check the token, validate, call the location store or dispatch, answer.
+// Accept and decline (Prompt 7B) join this file.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { AppError, errorResponseSchema } from '../../lib/errors.js';
 import { assertOwnRider, requireRole } from '../auth/guards.js';
+import { listLiveOffers } from '../dispatch/offers.js';
+import { offersResponseSchema } from '../dispatch/schemas.js';
 import { recordPing } from './location.js';
 import { locationAcceptedSchema, locationBodySchema, pointFromBody, riderIdParamsSchema } from './schemas.js';
 
@@ -50,6 +52,34 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
         throw new AppError(503, 'LOCATION_UNAVAILABLE', 'Location store is unavailable, try again shortly');
       }
       return reply.status(202).send({ received: true as const });
+    },
+  );
+
+  app.get(
+    '/:id/offers',
+    {
+      onRequest: requireRole('rider'),
+      schema: {
+        summary: "A rider's open offers",
+        description:
+          'Rider only, and only for the rider id in the token. Lists offers this rider can still accept: ' +
+          'pending, inside their 30 s, for an order that is READY and has no rider yet. ' +
+          'A rider holds at most one offer at a time. Riders must keep pinging their location to get offers.',
+        tags: ['riders'],
+        security: [{ bearerAuth: [] }],
+        params: riderIdParamsSchema,
+        response: {
+          200: offersResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      assertOwnRider(request.user, request.params.id);
+      const live = await listLiveOffers(request.params.id);
+      return { offers: live.map((offer) => ({ offer_id: offer.offerId, order_id: offer.orderId })) };
     },
   );
 }

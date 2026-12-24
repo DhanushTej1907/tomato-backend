@@ -5,20 +5,9 @@
 // Started by server.ts, not by buildApp(): in tests a background sweep with the real clock
 // would delete pings that a test recorded at an injected time in the past.
 import type { FastifyBaseLogger } from 'fastify';
-import { config } from '../../config.js';
-import { lastPingAt, removeStale } from './location.js';
+import { removeStale, ridersActive } from './location.js';
 
 export const SWEEP_INTERVAL_MS = 15_000;
-
-/**
- * True while a ping arrived within RIDER_OFFLINE_SECONDS plus one sweep interval. The
- * extra interval makes sure one last sweep runs after the final rider goes silent. After
- * that the sweeper sends Redis nothing, which saves Upstash commands on an idle server.
- * The check is in memory: it costs no Redis command.
- */
-export function ridersActive(nowMs: number): boolean {
-  return nowMs - lastPingAt() <= config.RIDER_OFFLINE_SECONDS * 1000 + SWEEP_INTERVAL_MS;
-}
 
 /** One sweep: removes stale riders if riders are active. Returns how many were removed. */
 export async function sweepOnce(nowMs = Date.now()): Promise<number> {

@@ -3,7 +3,9 @@
 import { buildApp } from './app.js';
 import { config } from './config.js';
 import { closeDb } from './db/client.js';
+import { startDispatch } from './modules/dispatch/runner.js';
 import { startLocationSweeper } from './modules/riders/sweeper.js';
+import { closeQueue } from './queue/queue.js';
 import { closeRedis } from './redis.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -11,6 +13,9 @@ const SHUTDOWN_TIMEOUT_MS = 10_000;
 const app = await buildApp();
 // Background work lives here, not in buildApp(), so tests that build an app run none of it.
 const stopSweeper = startLocationSweeper(app.log);
+// The dispatch worker, the reconciler and the idle switch. Returns at once: it never waits
+// for Redis, so the server starts and /health answers even while Redis is down.
+const dispatch = startDispatch(app.log);
 
 let shuttingDown = false;
 
@@ -30,9 +35,13 @@ async function shutdown(signal: string) {
 
   try {
     stopSweeper();
-    // Stops accepting new requests and lets in-flight ones finish. Only then close the
-    // connections those requests were using. (The dispatch worker joins this in Prompt 7A.)
+    // Stops accepting new requests and lets in-flight ones finish (they may still queue a
+    // job, so the queue stays open until after this).
     await app.close();
+    // Stops the reconciler timer, then waits for running jobs and closes the worker.
+    await dispatch.stop();
+    // Only now close the connections that requests and jobs were using.
+    await closeQueue();
     await closeRedis();
     await closeDb();
     process.exit(0);

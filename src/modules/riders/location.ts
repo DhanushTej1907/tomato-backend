@@ -10,6 +10,7 @@
 // guards still decide who gets it, and 60 s is far more than any clock difference.
 import type { ChainableCommander } from 'ioredis';
 import { config } from '../../config.js';
+import { events } from '../../events.js';
 import type { Point } from '../../lib/geo.js';
 import { redis } from '../../redis.js';
 
@@ -36,15 +37,33 @@ export interface RiderPosition extends Point {
   online: boolean;
 }
 
-// Time of the newest ping this process has recorded. The sweeper reads it to stay idle,
-// sending Redis nothing, when no rider has pinged for a while.
+// Time of the newest ping this process has recorded. The sweeper and dispatch read it to
+// stay idle, sending Redis and Postgres nothing, when no rider has pinged for a while.
 let lastPingMs = 0;
 
 export function lastPingAt(): number {
   return lastPingMs;
 }
 
+/** Tests only: forget every ping, as if the server had just started. */
+export function resetLastPingForTests(): void {
+  lastPingMs = 0;
+}
+
 const offlineAfterMs = () => config.RIDER_OFFLINE_SECONDS * 1000;
+
+// One sweeper interval on top of the offline time (60 + 15 = 75 s), so one last sweep runs
+// after the final rider goes silent.
+const IDLE_AFTER_EXTRA_MS = 15_000;
+
+/**
+ * True while a ping arrived within RIDER_OFFLINE_SECONDS + 15 s (75 s by default). When it
+ * is false every rider is offline, so the sweeper and dispatch have nothing to do and
+ * stay idle. The check is in memory: it costs no Redis command.
+ */
+export function ridersActive(nowMs: number): boolean {
+  return nowMs - lastPingMs <= offlineAfterMs() + IDLE_AFTER_EXTRA_MS;
+}
 
 /** A rider is online if their last ping is less than RIDER_OFFLINE_SECONDS old. */
 function isOnline(lastSeenMs: number, nowMs: number): boolean {
@@ -83,7 +102,11 @@ export async function recordPings(pings: Ping[], nowMs = Date.now()): Promise<vo
   pipeline.geoadd(GEO_KEY, ...pings.flatMap((ping) => [ping.lng, ping.lat, ping.riderId]));
   pipeline.zadd(SEEN_KEY, ...pings.flatMap((ping) => [nowMs, ping.riderId]));
   await execOrThrow(pipeline);
+  // Checked before lastPingMs moves: was everyone silent until this ping?
+  const wasIdle = !ridersActive(nowMs);
   lastPingMs = Math.max(lastPingMs, nowMs);
+  // Riders are back after a quiet spell: dispatch wakes up and resumes waiting orders.
+  if (wasIdle) events.emit('ridersReturned');
 }
 
 export async function recordPing(riderId: string, lat: number, lng: number, nowMs = Date.now()): Promise<void> {
