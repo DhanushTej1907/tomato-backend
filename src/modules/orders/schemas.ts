@@ -5,6 +5,7 @@
 // IS sent must be valid: an empty items list or qty 0 is a 400, not silently replaced.
 import { z } from 'zod';
 import { orderStatus } from '../../db/schema.js';
+import { etaSchema, riderLiveSchema } from '../tracking/schemas.js';
 
 // Defaults used when the client leaves a field out. Prices are in rupees, like `total`.
 export const DEFAULT_ITEM = { name: 'Item', qty: 1, price: 100 } as const;
@@ -121,3 +122,33 @@ export const orderResponseSchema = z
   });
 
 export type OrderResponse = z.infer<typeof orderResponseSchema>;
+
+// GET /api/orders/:id only: the order plus its live part. rider_id stays on a delivered
+// order as history; `rider` is the live view and is null once the rider no longer carries it.
+export const orderDetailsResponseSchema = orderResponseSchema
+  .extend({
+    rider: riderLiveSchema.nullable(),
+    eta: etaSchema.nullable(),
+  })
+  .meta({
+    examples: [
+      {
+        id: '5d6e7f80-1a2b-4c3d-8e9f-0a1b2c3d4e5f',
+        status: 'PICKED_UP',
+        total: 281,
+        items: [{ name: 'Masala Dosa', qty: 2, price: 120.5 }, { name: 'Filter Coffee', qty: 1, price: 40 }],
+        customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
+        restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+        rider_id: '9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
+        payment_status: 'PAID',
+        drop: { lat: 12.975, lng: 77.6 },
+        created_at: '2026-12-23T10:15:00.000Z',
+        rider: {
+          id: '9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
+          location: { lat: 12.9731, lng: 77.5969, updated_at: '2026-12-23T10:41:05.000Z', stale: false },
+          location_status: 'LIVE',
+        },
+        eta: { minutes: 2, stale: false },
+      },
+    ],
+  });

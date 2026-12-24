@@ -3,6 +3,8 @@
 // so memory stays flat however long riders keep pinging:
 //   riders:geo   a GEO set: member = rider id, position = lng/lat. GEOSEARCH finds the nearest.
 //   riders:seen  a sorted set: member = rider id, score = time of the last ping in ms.
+// A rider silent for 60 s is offline (skipped by every search) but their last position is
+// kept for 30 min (RIDER_FORGET_SECONDS), so live tracking can still show it, marked stale.
 //
 // Clock: every function takes `nowMs`, defaulting to Date.now(), so tests can move time
 // instead of sleeping. The app clock is fine here, unlike offer expiry (rule 6, which uses
@@ -51,6 +53,7 @@ export function resetLastPingForTests(): void {
 }
 
 const offlineAfterMs = () => config.RIDER_OFFLINE_SECONDS * 1000;
+const forgetAfterMs = () => config.RIDER_FORGET_SECONDS * 1000;
 
 // One sweeper interval on top of the offline time (60 + 15 = 75 s), so one last sweep runs
 // after the final rider goes silent.
@@ -59,7 +62,9 @@ const IDLE_AFTER_EXTRA_MS = 15_000;
 /**
  * True while a ping arrived within RIDER_OFFLINE_SECONDS + 15 s (75 s by default). When it
  * is false every rider is offline, so the sweeper and dispatch have nothing to do and
- * stay idle. The check is in memory: it costs no Redis command.
+ * stay idle. The check is in memory: it costs no Redis command. It does not depend on how
+ * long positions are kept (RIDER_FORGET_SECONDS): idle mode still starts 75 s after the
+ * last ping even while silent riders' positions are still stored.
  */
 export function ridersActive(nowMs: number): boolean {
   return nowMs - lastPingMs <= offlineAfterMs() + IDLE_AFTER_EXTRA_MS;
@@ -107,6 +112,11 @@ export async function recordPings(pings: Ping[], nowMs = Date.now()): Promise<vo
   lastPingMs = Math.max(lastPingMs, nowMs);
   // Riders are back after a quiet spell: dispatch wakes up and resumes waiting orders.
   if (wasIdle) events.emit('ridersReturned');
+  // Live tracking forwards each move to the customers watching that rider's order, from
+  // memory (tracking/hub.ts): still no Postgres on this path.
+  for (const ping of pings) {
+    events.emit('riderMoved', { riderId: ping.riderId, lat: ping.lat, lng: ping.lng, atMs: nowMs });
+  }
 }
 
 export async function recordPing(riderId: string, lat: number, lng: number, nowMs = Date.now()): Promise<void> {
@@ -119,6 +129,10 @@ export async function recordPing(riderId: string, lat: number, lng: number, nowM
  */
 export async function findNearby(lat: number, lng: number, radiusKm: number, nowMs = Date.now()): Promise<NearbyRider[]> {
   // Each entry: [riderId, distance in km, [lng, lat]], as strings.
+  // No COUNT, on purpose. riders:geo also holds riders who went silent up to 30 min ago, and
+  // they are filtered out only below. With COUNT 10, ten silent riders standing at the
+  // restaurant would fill the result and hide an online rider 2 km away. Any limit must be
+  // applied after the online filter, never in GEOSEARCH.
   const found = (await redis.geosearch(
     GEO_KEY,
     'FROMLONLAT', lng, lat,
@@ -143,30 +157,49 @@ export async function findNearby(lat: number, lng: number, radiusKm: number, now
   return riders;
 }
 
+/**
+ * Where several riders are, in ONE round trip of 2 commands (GEOPOS and ZMSCORE both take
+ * many ids). The map has an entry only for riders Redis has a position for.
+ */
+export async function getPositions(riderIds: string[], nowMs = Date.now()): Promise<Map<string, RiderPosition>> {
+  const positions = new Map<string, RiderPosition>();
+  // Nothing to ask. Also required: GEOPOS and ZMSCORE with no members are Redis errors.
+  if (riderIds.length === 0) return positions;
+  const [points, scores] = await execOrThrow(
+    redis.pipeline().geopos(GEO_KEY, ...riderIds).zmscore(SEEN_KEY, ...riderIds),
+  );
+  riderIds.forEach((riderId, i) => {
+    const point = (points as ([string, string] | null)[])[i];
+    if (!point) return;
+    const score = (scores as (string | null)[])[i];
+    const lastSeenMs = score === null || score === undefined ? null : Number(score);
+    positions.set(riderId, {
+      lat: Number(point[1]),
+      lng: Number(point[0]),
+      lastSeenMs,
+      online: lastSeenMs !== null && isOnline(lastSeenMs, nowMs),
+    });
+  });
+  return positions;
+}
+
 /** Where one rider is and whether they are online, or null if Redis has no position for them. */
 export async function getPosition(riderId: string, nowMs = Date.now()): Promise<RiderPosition | null> {
-  const [positions, score] = await execOrThrow(redis.pipeline().geopos(GEO_KEY, riderId).zscore(SEEN_KEY, riderId));
-  const point = (positions as ([string, string] | null)[])[0];
-  if (!point) return null;
-  const lastSeenMs = score === null ? null : Number(score);
-  return {
-    lat: Number(point[1]),
-    lng: Number(point[0]),
-    lastSeenMs,
-    online: lastSeenMs !== null && isOnline(lastSeenMs, nowMs),
-  };
+  return (await getPositions([riderId], nowMs)).get(riderId) ?? null;
 }
 
 /**
- * Deletes riders whose last ping is RIDER_OFFLINE_SECONDS old or more, from both keys.
- * Returns how many were removed.
+ * Deletes riders whose last ping is RIDER_FORGET_SECONDS (30 min) old or more, from both
+ * keys. Returns how many were removed. Riders silent for 60 s to 30 min stay: they are
+ * offline for dispatch (findNearby checks the time itself), but tracking can still show
+ * where they were last seen.
  *
  * Not atomic, on purpose: a rider who pings between the read and the ZREM is removed just
  * after that ping, and is invisible until their next ping 5 s later. That is harmless,
  * because this only frees memory; findNearby checks last-seen times itself.
  */
 export async function removeStale(nowMs = Date.now()): Promise<number> {
-  const cutoffMs = nowMs - offlineAfterMs();
+  const cutoffMs = nowMs - forgetAfterMs();
   const staleIds = await redis.zrangebyscore(SEEN_KEY, '-inf', cutoffMs, 'LIMIT', 0, MAX_REMOVED_PER_SWEEP);
   // Nobody stale: one read, no writes.
   if (staleIds.length === 0) return 0;

@@ -11,11 +11,13 @@ import { reconcileOnce } from '../src/modules/dispatch/reconciler.js';
 import { startDispatch, type DispatchHandle } from '../src/modules/dispatch/runner.js';
 import { requestSearch, recentlyRequested } from '../src/modules/dispatch/searches.js';
 import { radiusKmFor, runFindRider, runOfferTimeout } from '../src/modules/dispatch/service.js';
+import { recordPing } from '../src/modules/riders/location.js';
 import { closeQueue } from '../src/queue/queue.js';
 import { closeRedis, redis } from '../src/redis.js';
 import { bearer, tokenFor } from './support/auth.js';
 import { resetDb } from './support/db.js';
 import {
+  CENTER,
   offersFor,
   pendingOffer,
   pingAt,
@@ -200,6 +202,35 @@ describe('making offers', () => {
     const offer = await waitFor(() => pendingOffer(order.id), 5_000, 'an offer');
 
     expect(offer.riderId).toBe(free.id);
+  });
+
+  // Positions are kept for 30 min so tracking can show a stale one, but "offline" is still
+  // 60 s: findNearby checks the last ping itself.
+  it('never offers to a rider silent for over 60 s, even standing at the restaurant', async () => {
+    const silent = await insertRider();
+    await recordPing(silent.id, CENTER.lat, CENTER.lng, Date.now() - 61_000);
+    const live = await riderAt(2);
+    const order = await readyOrder();
+
+    await onOrderReady(order.id);
+    const offer = await waitFor(() => pendingOffer(order.id), 5_000, 'an offer');
+
+    expect(offer.riderId).toBe(live.id);
+    // The silent rider's position is still stored; it just does not count.
+    expect(await redis.zscore('riders:geo', silent.id)).not.toBeNull();
+    expect((await offersFor(order.id)).every((o) => o.riderId !== silent.id)).toBe(true);
+  });
+
+  it('makes no offer when the only rider nearby has been silent for over 60 s', async () => {
+    const silent = await insertRider();
+    await recordPing(silent.id, CENTER.lat, CENTER.lng, Date.now() - 61_000);
+    await riderAt(20); // far away but pinging, so retries keep running instead of idling
+    const order = await readyOrder();
+
+    await onOrderReady(order.id);
+    await sleep(800); // several retries
+
+    expect(await offersFor(order.id)).toHaveLength(0);
   });
 
   it('tries the next rider when the nearest one gets another offer at the same moment (23505 on the rider index)', async () => {

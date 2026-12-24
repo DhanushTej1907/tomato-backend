@@ -18,4 +18,6 @@ export const testEnv = {
   // Short dispatch timings, so offer timeouts and retries take seconds, not minutes.
   OFFER_TTL_SECONDS: '2',
   DISPATCH_RETRY_SECONDS: '0.2,0.2,0.2,0.3',
+  // Tracking heartbeats (and their re-reads) every 0.5 s instead of 15 s.
+  TRACK_HEARTBEAT_SECONDS: '0.5',
 };

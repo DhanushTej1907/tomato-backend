@@ -5,6 +5,7 @@ import { and, eq, gt, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { lockOrder } from '../../db/locks.js';
 import { offers, orderEvents, orders, restaurants, riders } from '../../db/schema.js';
+import { announceOrder } from '../../events.js';
 import { AppError } from '../../lib/errors.js';
 import { randomPointNear, type Point } from '../../lib/geo.js';
 import { assertCanWrite } from '../auth/guards.js';
@@ -284,7 +285,9 @@ export async function changeOrderStatus(
     });
   }
 
-  // After the commit, never inside it (CLAUDE.md rule 8).
+  // After the commit, never inside it (CLAUDE.md rule 8). Live tracking first: it only
+  // writes to open streams in memory and returns at once.
+  announceOrder(updated);
   if (to === 'READY') await onOrderReady(updated.id);
   if (to === 'CANCELLED') onOrderCancelled(updated.id);
   // A rider got a unit of capacity back: search at once for orders waiting for one. Only

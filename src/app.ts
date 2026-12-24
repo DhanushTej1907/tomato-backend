@@ -1,6 +1,7 @@
 // buildApp() creates a fully configured Fastify app without starting it.
 // server.ts starts it on a port; tests call app.inject() and never open a port.
 import { randomUUID } from 'node:crypto';
+import type { Writable } from 'node:stream';
 import Fastify, { type FastifyRequest } from 'fastify';
 import fastifyJwt from '@fastify/jwt';
 import fastifySwagger from '@fastify/swagger';
@@ -20,18 +21,21 @@ import { evalRoutes } from './modules/eval/routes.js';
 import { orderRoutes } from './modules/orders/routes.js';
 import { paymentRoutes } from './modules/payments/routes.js';
 import { riderRoutes } from './modules/riders/routes.js';
+import { trackingRoutes } from './modules/tracking/routes.js';
 
 /** Hides the value of ?token=... so tokens never reach the logs (CLAUDE.md, "Security"). */
-function maskTokenInUrl(url: string): string {
+export function maskTokenInUrl(url: string): string {
   return url.replace(/([?&]token=)[^&]*/gi, '$1[REDACTED]');
 }
 
 export interface BuildAppOptions {
   /** Whether POST /api/eval/actors exists. Defaults to EVAL_ENABLED; tests can override it. */
   evalEnabled?: boolean;
+  /** Tests only: write log lines here, at level info, to check what reaches the logs. */
+  logStream?: Writable;
 }
 
-export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOptions = {}) {
+export async function buildApp({ evalEnabled = config.EVAL_ENABLED, logStream }: BuildAppOptions = {}) {
   const app = Fastify({
     // Render's proxy sits in front of us; trust its X-Forwarded-For so request.ip is the
     // real client, which the rate limiter will key on.
@@ -40,7 +44,8 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOp
     // header and in error bodies, so one id links a client's report to our logs.
     genReqId: () => randomUUID(),
     logger: {
-      level: config.LOG_LEVEL,
+      level: logStream ? 'info' : config.LOG_LEVEL,
+      ...(logStream ? { stream: logStream } : {}),
       // Log a few safe request fields. Headers are deliberately left out, so the
       // Authorization header (a bearer token) is never written to the logs.
       serializers: {
@@ -122,6 +127,8 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOp
 
   await app.register(authRoutes, { prefix: '/api/auth' });
   await app.register(orderRoutes, { prefix: '/api/orders' });
+  // GET /api/orders/:id/track. Its own plugin: it keeps long-lived streams and closes them on shutdown.
+  await app.register(trackingRoutes, { prefix: '/api/orders' });
   await app.register(riderRoutes, { prefix: '/api/riders' });
   // Its own plugin scope: it reads raw bytes instead of JSON, and only it does.
   await app.register(paymentRoutes, { prefix: '/api/payments' });

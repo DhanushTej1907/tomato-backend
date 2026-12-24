@@ -10,11 +10,13 @@ import {
   changeStatusBodySchema,
   createOrderBodySchema,
   createOrderHeadersSchema,
+  orderDetailsResponseSchema,
   orderIdParamsSchema,
   orderResponseSchema,
 } from './schemas.js';
 import { assertCanViewOrder, changeOrderStatus, createOrder, formatOrder, getOrder } from './service.js';
 import { transitionsAsMarkdown } from './transitions.js';
+import { liveViewForOrder } from '../tracking/view.js';
 
 export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
@@ -62,12 +64,16 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
       onRequest: authenticate,
       schema: {
         summary: 'Get an order',
-        description: "Visible to the order's customer, its restaurant, its assigned rider, and admins.",
+        description:
+          "Visible to the order's customer, its restaurant, its assigned rider, and admins. " +
+          '`rider` (live position) and `eta` are null until a rider is assigned and after delivery or ' +
+          'cancellation; if the location store is down, location_status is UNAVAILABLE. ' +
+          'For live updates use GET /api/orders/{id}/track.',
         tags: ['orders'],
         security: [{ bearerAuth: [] }],
         params: orderIdParamsSchema,
         response: {
-          200: orderResponseSchema,
+          200: orderDetailsResponseSchema,
           400: errorResponseSchema,
           401: errorResponseSchema,
           403: errorResponseSchema,
@@ -78,7 +84,8 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
     async (request) => {
       const order = await getOrder(request.params.id);
       assertCanViewOrder(request.user, order);
-      return formatOrder(order);
+      const live = await liveViewForOrder(order);
+      return { ...formatOrder(order), ...live };
     },
   );
 

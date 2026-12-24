@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`) and rider location pings (`POST /api/riders/:id/location`).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, and live tracking with ETA (`GET /api/orders/:id/track`).
 
 ## Orders
 
@@ -34,6 +34,45 @@ It reads the secret from `.env`, so to pay on another server `.env` must hold th
 A rider sends `POST /api/riders/:id/location` about every 5 seconds with their own rider token and the body `{"lat": 12.9716, "lng": 77.5946}` (`latitude`/`longitude` also work). The answer is 202 `{"received": true}`. Positions live only in Redis, one entry per rider; a rider with no ping for 60 seconds is offline and gets no offers. Another rider's id gives 403, bad coordinates 400, and 503 `LOCATION_UNAVAILABLE` means Redis is unreachable. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Rider locations".
 
 To see what Redis holds locally: `docker compose exec redis redis-cli ZRANGE riders:seen 0 -1 WITHSCORES` (rider ids with the time of their last ping, in milliseconds).
+
+## Live tracking
+
+`GET /api/orders/:id/track` is a live stream (Server-Sent Events): the response stays open and the server writes an event into it whenever something changes. It is open to the order's customer, its restaurant, its assigned rider and admins. Send the token as `Authorization: Bearer <token>`, or as `?token=<token>` for a browser's `EventSource`, which cannot set headers. The token is hidden from the logs. A missing or bad token gives 401, a stranger 403, an unknown order 404, all as the normal JSON error, before the stream starts.
+
+To watch one in PowerShell (`-N` prints events as they arrive):
+
+```powershell
+curl.exe -N "http://localhost:3000/api/orders/ORDER_ID/track?token=TOKEN"
+```
+
+Each event is `event: <name>` plus `data: <JSON>`. The stream starts with `retry: 3000`, so a browser reconnects 3 s after a drop and gets a fresh snapshot.
+
+| event | data |
+|---|---|
+| `snapshot` | `{order_id, status, rider, eta, at}`: always first |
+| `status` | `{order_id, status, at}` |
+| `location` | `{order_id, rider}`: the rider appeared, moved, went stale, or their position became unavailable |
+| `eta` | `{order_id, eta}`: only when the minutes or the stale flag change |
+| `heartbeat` | `{at}`: every 15 s |
+
+- `rider` is `null` before a rider is assigned and after DELIVERED or CANCELLED. Otherwise it is `{id, location: {lat, lng, updated_at, stale} | null, location_status}`, where `location_status` is `LIVE`, `STALE` (last ping over 60 s old; the last known position is shown with its time), `UNKNOWN` (no position stored) or `UNAVAILABLE` (Redis is down; status updates still arrive).
+- `eta` is `{minutes, stale}` or `null` (no rider, or no known position). It is straight-line distance × 1.3 ÷ 20 km/h: rider → restaurant → customer before pickup, rider → customer after, at least 1 minute.
+- On DELIVERED or CANCELLED the stream sends the final `status` and closes. Opening a finished order sends the snapshot and closes.
+
+Example:
+
+```text
+event: snapshot
+data: {"order_id":"5d6e7f80-...","status":"PICKED_UP","rider":{"id":"9c8b7a6d-...","location":{"lat":12.9806,"lng":77.5946,"updated_at":"2026-12-24T10:41:05.000Z","stale":false},"location_status":"LIVE"},"eta":{"minutes":16,"stale":false},"at":"2026-12-24T10:41:07.000Z"}
+
+event: location
+data: {"order_id":"5d6e7f80-...","rider":{"id":"9c8b7a6d-...","location":{"lat":12.9761,"lng":77.5946,"updated_at":"2026-12-24T10:41:10.000Z","stale":false},"location_status":"LIVE"}}
+
+event: eta
+data: {"order_id":"5d6e7f80-...","eta":{"minutes":13,"stale":false}}
+```
+
+`GET /api/orders/:id` also returns `rider` and `eta` in the same shape. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Live tracking and ETA".
 
 ## Prerequisites
 
@@ -156,3 +195,4 @@ Every error has the same shape, whatever went wrong:
 | Dispatch offers | Wrote the BullMQ queue and worker (own Redis connections, unique job ids), the find-rider and offer-timeout jobs, nearest-first offers with retries that widen to 8 km and never shrink, the reconciler (startup, every 30 s, on returning pings), idle mode that pauses the worker and parks orders when no rider has pinged for 75 s, the order lock that closes the cancel-vs-offer race, `GET /api/riders/:id/offers`, a Redis command counter script and 29 new tests; checked that BullMQ 6 runs on our ioredis 6 | Chose the order lock (advisory lock) over allowing a harmless leftover offer; decided a restaurant may cancel a READY order only while no rider is assigned, checked inside the guarded UPDATE; asked for reconciler rounds to continue after the highest round, a radius that never shrinks, a failed add to clear its mark, and a server that starts with Redis down |
 | Accepting and declining offers | Wrote `acceptOffer` (one transaction, three guarded UPDATEs in the order offers, orders, riders, then a read after the rollback to give the real 409 reason), the decline endpoint that searches again at once, `searchWaitingOrders` after a delivery, a freeing cancel or an accept that leaves room, the lock table with the no-deadlock argument in ARCHITECTURE.md, and 27 new tests (50 parallel accepts, accept vs admin and restaurant cancel 50 rounds each, parallel DELIVERED and cancels, Redis down); found that equal head starts let the accept win every race round and widened them so both outcomes are tested | Set the requirements before the plan: exact codes per refusal, 404 for an unknown offer, 409 for a repeated accept, `rider_id` from `RETURNING`, a limited search after delivery, Redis down never failing accept or decline. After reading the plan, added the search after an accept that leaves room (limit 2), asked for foreign-key locks and the webhook's `FOR UPDATE` in the deadlock argument, and corrected the race test to check `active_load` against open orders |
 | Race tests | Wrote races on the local Postgres and Redis: 50 parallel accepts, 50 riders racing for one order and one rider accepting 10 offers on a temporary database without the PENDING indexes (with and without the backstops), accept vs the offer timeout and vs cancel (100 rounds each, both outcomes counted), and 50 orders dispatched by 3 workers and by two real server processes; a shared SQL invariant helper. The two-process test found that orders could be stranded for 60 s or more when two instances share the queue; fixed in `searches.ts` (only a job this process replaced is superseded, with bounded memory) and corrected ARCHITECTURE.md. Proved each guard matters by removing it and watching a test fail | Asked for a temporary database for the dropped-index test, the two-process run (as during a Render deploy), counts for both outcomes, the guard-removal proof, one invariant helper and three full runs; required the search memory to stay bounded and 30 riders instead of 25 so the scenario cannot fail by chance |
+| Live tracking and ETA | Wrote `GET /api/orders/:id/track` (SSE): a hub in memory that routes order announcements (sent only after each commit) and rider pings to the right streams with no Postgres query, subscribe-before-snapshot with forward-only merging so no update is lost, a 15 s heartbeat that re-reads orders and positions only while streams are open, stale and unavailable locations, closing on DELIVERED/CANCELLED and on shutdown, dropping slow clients, `?token=` for this route only; the pure `estimateEtaMinutes`; `rider` and `eta` on `GET /api/orders/:id`; 30 min position retention with guards; 43 new tests, including real HTTP streams; broke subscribe-before-snapshot on purpose to see the gap test fail | Set 10 requirements before the plan (no lost update in the snapshot gap, no Postgres on pings, heartbeat re-read for two servers during a deploy, null rider and ETA before assignment, stale marking, no rider after delivery, auth before the stream, proxy headers, slow clients, shutdown, Redis down). Chose to keep positions 30 min and a stale-marked ETA; then asked for guards so silent riders cannot crowd `findNearby`, idle mode still starts after 75 s, an idle sweeper sends nothing, and a silent rider gets no offers. After reading the plan, added: listen for disconnect before loading, clean close on a failed snapshot, retry on a failed heartbeat, and keeping plugin headers through `hijack()` |

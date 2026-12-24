@@ -1,6 +1,10 @@
-// Removes riders who stopped pinging, every 15 s, but only while riders are active.
-// Searches already skip silent riders (findNearby checks last-seen times), so this only
-// keeps Redis from filling up with old entries.
+// Removes riders silent for 30 min (RIDER_FORGET_SECONDS), every 15 s, but only while
+// riders are active. Searches already skip riders silent for 60 s (findNearby checks
+// last-seen times), so this only keeps Redis from filling up with old entries.
+//
+// While nobody pings (75 s after the last ping) a sweep sends Redis nothing at all, so an
+// idle Upstash sees no commands. Riders left behind then are removed the next time riders
+// are active; until then memory still holds at most one entry per rider.
 //
 // Started by server.ts, not by buildApp(): in tests a background sweep with the real clock
 // would delete pings that a test recorded at an injected time in the past.

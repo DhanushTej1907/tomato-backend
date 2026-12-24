@@ -102,7 +102,7 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 
 **Redis down.** The server still starts and `/health` answers: nothing at startup waits for Redis, and ioredis keeps reconnecting. A READY change still succeeds (the add gives up after 2 s). When Redis returns, rider pings succeed again, `ridersReturned` fires and the reconciler catches up. On shutdown, `worker.close()` gets 3 s if Redis is unreachable, since no job can run without it.
 
-**Shutdown order:** sweeper, then HTTP (in-flight requests may still queue), then the worker (running jobs finish), then the queue and Redis, then Postgres.
+**Shutdown order:** sweeper, then HTTP (its `preClose` hook first ends every tracking stream, which never ends by itself; in-flight requests may still queue), then the worker (running jobs finish), then the queue and Redis, then Postgres.
 
 ### Preventing double assignment
 
@@ -195,23 +195,33 @@ They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job
 
 **Search.** `findNearby` runs `GEOSEARCH ... BYRADIUS ... ASC WITHDIST`, then one `ZMSCORE` for the last-seen times of everyone found: two round trips, nearest first. Nobody in range means no `ZMSCORE` at all.
 
-**Offline.** A rider whose last ping is 60 s old or more (`RIDER_OFFLINE_SECONDS`) is skipped by every search, whether or not the sweeper has removed them yet. Last-seen times use the app clock, not the database clock: they only decide who is *offered* an order, and the Postgres guards still decide who gets it.
+**Offline.** A rider whose last ping is 60 s old or more (`RIDER_OFFLINE_SECONDS`) is skipped by every search, although their position stays stored for 30 min (see "Sweeper"). Last-seen times use the app clock, not the database clock: they only decide who is *offered* an order, and the Postgres guards still decide who gets it.
 
-**Sweeper.** Every 15 s, `removeStale` reads riders older than 60 s and removes them from both keys. It runs only while a ping arrived in the last 75 s (60 + one interval, so one last sweep follows the final ping), and that check is in memory, so an idle server sends Upstash nothing. The read and the delete are not atomic: a rider who pings in between is removed, and invisible until their next ping 5 s later. Harmless, because the sweeper only frees memory. It starts in `server.ts`, not `buildApp()`, so tests never run it in the background.
+- `findNearby` runs GEOSEARCH with **no `COUNT`** and filters by last ping afterwards. Silent riders are still in `riders:geo`, so a `COUNT` before the filter would let ten silent riders at the restaurant hide an online rider 2 km away. Any limit must come after the filter.
+
+**Sweeper.** Every 15 s, `removeStale` reads riders silent for 30 min or more (`RIDER_FORGET_SECONDS`) and removes them from both keys. Riders silent between 60 s and 30 min stay: offline for dispatch, but live tracking can still show where they were last seen, marked stale. It runs only while a ping arrived in the last 75 s, and that check is in memory, so an idle server sends Upstash nothing; riders left behind then are removed the next time riders are active, and memory still holds at most one entry per rider. Idle mode uses the same 75 s check and does not depend on what the store still holds. The read and the delete are not atomic: a rider who pings in between is removed, and invisible until their next ping 5 s later. Harmless, because the sweeper only frees memory. It starts in `server.ts`, not `buildApp()`, so tests never run it in the background.
 
 **Scaling.** 50,000 orders a day needs roughly 2,000 riders at peak *(estimate)*, which is 400 pings a second (800 commands) and well within one Redis. After that: run more API instances, split the GEO key by zone, then buffer pings in a stream if history is needed.
 
 ## Live tracking and ETA
 
-`GET /api/orders/:id/track` is Server-Sent Events, open to the order's customer, restaurant, rider and admin. Browsers cannot set headers on `EventSource`, so `?token=` is also accepted, and is redacted from logs.
+`GET /api/orders/:id/track` is Server-Sent Events, open to the order's customer, restaurant, rider and admin (`canViewOrder`). Browsers cannot set headers on `EventSource`, so this route alone also accepts `?token=` (`authenticateWithQueryToken`), and the log serializer redacts it. The token, the order (404) and access (403) are checked **before** the stream starts, so failures keep the normal JSON error. The event format is in README.md and in /docs.
 
-The first event is a full snapshot, so reconnecting always recovers. Then come `status`, `location` and `eta` events, with a heartbeat every 15 s.
+The first event is a full snapshot, so reconnecting always recovers (the stream starts with `retry: 3000`). Then come `status`, `location` and `eta` events, with a `heartbeat` every 15 s (`TRACK_HEARTBEAT_SECONDS`). On DELIVERED or CANCELLED the final `status` is sent and the stream closes; a finished order gets its snapshot and closes.
 
-ETA = haversine distance × 1.3 road factor ÷ 20 km/h *(defaults)*:
-- before pickup: rider to restaurant, plus restaurant to customer, plus any preparation time left
+`src/modules/tracking/`:
+- **Announcements.** `changeOrderStatus`, `acceptOffer` and the payment webhook call `announceOrder` (`src/events.ts`, event `orderUpdated`) **after** their commit, so a rolled-back change is never shown. `recordPings` emits `riderMoved` after the Redis write.
+- **Hub** (`hub.ts`). In memory: order id → streams, and rider id → streams whose order that rider carries. An announcement goes only to those streams, so a ping reaches its watchers **without a Postgres query**. The rider entry is added when an accept is announced (or the snapshot or a heartbeat names the rider) and removed when the stream closes, which delivery and cancellation always do. The hub listens to the bus and runs its timer only while a stream is open. Its listeners catch their own errors, because they run inside the emit of a request that has already committed.
+- **No lost update.** A new stream (1) joins the hub, (2) reads the order from Postgres, (3) watches the rider, (4) reads the position from Redis, (5) sends the snapshot, then replays what arrived since step 1. Merging is forward-only: a status only moves to a later one (CANCELLED and DELIVERED are both final), a rider once set is never replaced, and a position is replaced only by a newer ping. So news already in the snapshot sends nothing, and late or out-of-order news can never undo newer news.
+- **Heartbeat re-read.** The bus is per process, and during a Render deploy two servers run for a while, so a change made on the other one is never announced here. Each tick re-reads every watched order (one query) and every watched rider's position (one pipeline, 2 commands), sends what was missed (also a position that has just gone stale), then the heartbeat. A failed read is logged, the heartbeat still goes out, and the next tick retries; overlapping ticks are skipped. With no stream open there are no ticks, so Neon and Upstash can sleep.
+- **Location.** `rider` is shown only while assigned (READY with a rider, or PICKED_UP), never after delivery or cancellation, although `rider_id` stays on the order. `location_status` is `LIVE`, `STALE` (last ping 60 s old or more: last known position with its time), `UNKNOWN` (nothing stored) or `UNAVAILABLE` (Redis unreachable; status still flows).
+- **Connections.** Headers `text/event-stream`, `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` stop proxies buffering. `reply.hijack()` makes Fastify skip headers set on the reply, so those (`x-request-id`, CORS if ever added) are copied in. The disconnect listener is attached before the snapshot load, so a client who leaves mid-load leaves nothing in the hub. A failed snapshot load closes the stream cleanly; the browser reconnects. A client with more than 64 KB unread is disconnected. On shutdown `preClose` ends every stream.
+
+ETA = haversine distance × 1.3 road factor ÷ 20 km/h *(defaults)*, `estimateEtaMinutes` in `src/lib/eta.ts`, a pure function:
+- before pickup (READY with a rider): rider to restaurant, plus restaurant to customer. No preparation time is added: a rider is assigned only once the order is READY, so the food is waiting, and before that there is no rider and the ETA is `null`.
 - after pickup: rider to customer
 
-It is recomputed on every ping of the assigned rider and is at least 1 minute until DELIVERED.
+It is recomputed on every ping of the assigned rider, rounded up, and is at least 1 minute until DELIVERED. From a stale position it is still computed and marked `stale: true`; with no known position it is `null`. `GET /api/orders/:id` returns the same `rider` and `eta`.
 
 ## Payments webhook
 
@@ -301,7 +311,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 | Postgres guards, not a Redis lock, for correctness | safe if Redis fails | a short row lock per accept | same design |
 | Current search per order kept in memory | no Redis commands | with two instances (a deploy) two retry chains can run for one order for a while: wasted work, never a double offer, never a stranded order | keep it in Redis |
 | One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
-| SSE hub and rate limits in memory | no Redis commands spent | one instance only | Redis pub/sub and shared counters |
+| SSE hub and rate limits in memory | no Redis commands spent | announcements stay in one instance; a second one (a deploy) is caught up by the 15 s heartbeat re-read | Redis pub/sub and shared counters |
 | BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |
 | Straight-line ETA | free, instant, checkable by hand | ignores roads and traffic | routing API |
 | Free tiers | no cost | Render sleeps without a ping, Neon wakes slowly | paid plans |

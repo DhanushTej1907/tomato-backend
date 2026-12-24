@@ -10,6 +10,7 @@ import { config } from '../../config.js';
 import { db } from '../../db/client.js';
 import { getPgError, PG_CHECK_VIOLATION, PG_UNIQUE_VIOLATION } from '../../db/errors.js';
 import { offers, orders, riders } from '../../db/schema.js';
+import { announceOrder } from '../../events.js';
 import { AppError } from '../../lib/errors.js';
 import { ACCEPT_SEARCH_LIMIT, onOfferDeclined, searchWaitingOrders } from './hooks.js';
 import { logDecision, logProblem } from './log.js';
@@ -97,6 +98,8 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<Acc
   }
 
   logDecision({ orderId: order.id, riderId, offerId, reason: 'OFFER_ACCEPTED' });
+  // After the commit: watchers of this order now see the rider and an ETA.
+  announceOrder(order);
   // After the commit, memory only: the order needs no more searching.
   forgetSearch(order.id);
   // While this rider held a PENDING offer, every search skipped them. If they still have

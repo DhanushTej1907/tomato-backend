@@ -2,6 +2,7 @@
 import { and, eq } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { orders, paymentEvents } from '../../db/schema.js';
+import { announceOrder } from '../../events.js';
 import { applySuccessfulPayment } from './policy.js';
 import type { WebhookBody, WebhookResponse } from './schemas.js';
 
@@ -14,7 +15,10 @@ export async function handlePaymentEvent(event: WebhookBody): Promise<WebhookRes
   const amountPaise = Math.round(event.data.amount * 100);
   const orderId = event.data.order_id;
 
-  return db.transaction(async (tx) => {
+  // The transaction returns the answer and, if the payment accepted the order, the order,
+  // so the change is announced only after the commit (CLAUDE.md rule 8).
+  type Outcome = { response: WebhookResponse; accepted: typeof orders.$inferSelect | null };
+  const { response, accepted } = await db.transaction(async (tx): Promise<Outcome> => {
     // Race-free replay protection, the same idea as idempotent order creation. The event id
     // is the primary key, so only one insert can succeed. If 10 copies arrive at once, the
     // others wait for the first to commit, then insert nothing and get no row back.
@@ -25,14 +29,12 @@ export async function handlePaymentEvent(event: WebhookBody): Promise<WebhookRes
       .onConflictDoNothing({ target: paymentEvents.id })
       .returning({ id: paymentEvents.id });
     if (!recorded) {
-      return { received: true, duplicate: true, result: null, order_status: null };
+      return { response: { received: true, duplicate: true, result: null, order_status: null }, accepted: null };
     }
 
-    const answer = (result: WebhookResponse['result'], orderStatus: WebhookResponse['order_status']) => ({
-      received: true as const,
-      duplicate: false,
-      result,
-      order_status: orderStatus,
+    const answer = (result: WebhookResponse['result'], orderStatus: WebhookResponse['order_status']): Outcome => ({
+      response: { received: true, duplicate: false, result, order_status: orderStatus },
+      accepted: null,
     });
 
     if (event.type !== 'payment.succeeded') return answer('IGNORED_TYPE', null);
@@ -49,7 +51,9 @@ export async function handlePaymentEvent(event: WebhookBody): Promise<WebhookRes
     if (order.status === 'PLACED') {
       const accepted = await applySuccessfulPayment(tx, orderId, event.id);
       // Cannot be null: we hold the row lock and saw PLACED. Report honestly if it ever is.
-      return accepted ? answer('ORDER_ACCEPTED', accepted.status) : answer('ORDER_NOT_PLACED', order.status);
+      return accepted
+        ? { ...answer('ORDER_ACCEPTED', accepted.status), accepted }
+        : answer('ORDER_NOT_PLACED', order.status);
     }
 
     if (order.status === 'CANCELLED') {
@@ -67,4 +71,7 @@ export async function handlePaymentEvent(event: WebhookBody): Promise<WebhookRes
     // Already accepted or later (for example, a second payment): record it, change nothing.
     return answer('ORDER_NOT_PLACED', order.status);
   });
+
+  if (accepted) announceOrder(accepted);
+  return response;
 }

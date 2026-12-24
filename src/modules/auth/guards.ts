@@ -24,6 +24,21 @@ export async function authenticate(request: FastifyRequest): Promise<void> {
   }
 }
 
+/**
+ * authenticate(), but the token may also come as ?token=, for the tracking stream only:
+ * a browser's EventSource cannot set an Authorization header. The header wins if both are
+ * sent. Other routes use authenticate(), so ?token= there is still a 401. app.ts hides the
+ * value of ?token= from every log line.
+ */
+export async function authenticateWithQueryToken(request: FastifyRequest): Promise<void> {
+  const { token } = request.query as { token?: unknown };
+  if (!request.headers.authorization && typeof token === 'string' && token !== '') {
+    // Copy it into the header, so the token is checked by exactly the same code as always.
+    request.headers.authorization = `Bearer ${token}`;
+  }
+  await authenticate(request);
+}
+
 /** A preHandler that lets through only these roles. Use: `preHandler: requireRole('rider')`. */
 export function requireRole(...roles: Role[]) {
   return async function checkRole(request: FastifyRequest): Promise<void> {

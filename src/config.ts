@@ -37,6 +37,12 @@ const envSchema = z.object({
 
   OFFER_TTL_SECONDS: positiveInt.default(30),
   RIDER_OFFLINE_SECONDS: positiveInt.default(60),
+  // How long the location store keeps a silent rider's last position. Offline still means
+  // RIDER_OFFLINE_SECONDS; this only lets tracking show a stale position instead of none.
+  RIDER_FORGET_SECONDS: positiveInt.default(1800),
+  // How often each open tracking stream gets a heartbeat and a re-read of its order.
+  // Decimals are allowed so tests can run several heartbeats in a second.
+  TRACK_HEARTBEAT_SECONDS: z.coerce.number().positive().default(15),
   // "3,5,8" becomes [3, 5, 8]: the search radius in km for each retry.
   SEARCH_RADIUS_KM: z
     .string()

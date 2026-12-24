@@ -4,7 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
 import { haversineKm } from '../src/lib/geo.js';
-import { findNearby, getPosition, recordPing, recordPings, removeStale } from '../src/modules/riders/location.js';
+import {
+  findNearby,
+  getPosition,
+  getPositions,
+  lastPingAt,
+  recordPing,
+  recordPings,
+  removeStale,
+  ridersActive,
+} from '../src/modules/riders/location.js';
 import { sweepOnce } from '../src/modules/riders/sweeper.js';
 import { closeRedis, redis } from '../src/redis.js';
 import { bearer, tokenFor } from './support/auth.js';
@@ -244,19 +253,56 @@ describe('location store', () => {
     expect(zmscoreSpy).not.toHaveBeenCalled();
   });
 
-  it('removeStale deletes only stale riders, from both keys', async () => {
+  it('removeStale deletes only riders silent for 30 min, from both keys', async () => {
     const now = Date.now();
     const fresh = randomUUID();
-    const stale = randomUUID();
+    const offline = randomUUID(); // silent 90 s: offline, but its last position is kept
+    const forgotten = randomUUID(); // silent 31 min
     await recordPing(fresh, CENTER.lat, CENTER.lng, now - 10_000);
-    await recordPing(stale, CENTER.lat, CENTER.lng, now - 90_000);
+    await recordPing(offline, CENTER.lat, CENTER.lng, now - 90_000);
+    await recordPing(forgotten, CENTER.lat, CENTER.lng, now - 31 * 60_000);
 
     const removed = await removeStale(now);
 
     expect(removed).toBe(1);
-    expect(await redis.zrange('riders:seen', 0, -1)).toEqual([fresh]);
+    expect((await redis.zrange('riders:seen', 0, -1)).sort()).toEqual([fresh, offline].sort());
     // riders:geo is a sorted set underneath, so ZRANGE lists its members.
-    expect(await redis.zrange('riders:geo', 0, -1)).toEqual([fresh]);
+    expect((await redis.zrange('riders:geo', 0, -1)).sort()).toEqual([fresh, offline].sort());
+    // Kept, but still offline for dispatch.
+    expect((await getPosition(offline, now))?.online).toBe(false);
+  });
+
+  it('silent riders, however many and however close, do not hide an online rider', async () => {
+    const now = Date.now();
+    // 30 riders silent for 2 min, standing right at the restaurant.
+    await recordPings(
+      Array.from({ length: 30 }, () => ({ riderId: randomUUID(), ...CENTER })),
+      now - 120_000,
+    );
+    const online = randomUUID();
+    await recordPing(online, CENTER.lat + 2 * KM, CENTER.lng, now);
+
+    const found = await findNearby(CENTER.lat, CENTER.lng, 3, now);
+
+    expect(found.map((rider) => rider.riderId)).toEqual([online]);
+  });
+
+  it('getPositions reads several riders in one pipeline, and an empty list sends nothing', async () => {
+    const now = Date.now();
+    const a = randomUUID();
+    const b = randomUUID();
+    await recordPing(a, CENTER.lat, CENTER.lng, now);
+    await recordPing(b, CENTER.lat + KM, CENTER.lng, now - 120_000);
+    const pipelineSpy = vi.spyOn(redis, 'pipeline');
+
+    expect((await getPositions([])).size).toBe(0);
+    expect(pipelineSpy).not.toHaveBeenCalled();
+
+    const positions = await getPositions([a, b, randomUUID()], now);
+    expect(pipelineSpy).toHaveBeenCalledTimes(1);
+    expect([...positions.keys()].sort()).toEqual([a, b].sort());
+    expect(positions.get(a)).toMatchObject({ lastSeenMs: now, online: true });
+    expect(positions.get(b)).toMatchObject({ lastSeenMs: now - 120_000, online: false });
   });
 
   it('removeStale sends no writes when nobody is stale', async () => {
@@ -276,7 +322,7 @@ describe('location sweeper', () => {
     // The newest ping this process has seen is now (other tests pinged just before), so
     // ten minutes from now riders are no longer active.
     await recordPing(randomUUID(), CENTER.lat, CENTER.lng, now);
-    await recordPing(stale, CENTER.lat, CENTER.lng, now - 600_000);
+    await recordPing(stale, CENTER.lat, CENTER.lng, now - 31 * 60_000);
 
     const whileIdle = await sweepOnce(now + 600_000);
     expect(whileIdle).toBe(0);
@@ -285,5 +331,31 @@ describe('location sweeper', () => {
     const whileActive = await sweepOnce(now);
     expect(whileActive).toBe(1);
     expect(await redis.zscore('riders:seen', stale)).toBeNull();
+  });
+
+  it('sends Redis no command once nobody has pinged for 75 s, though silent riders are still stored', async () => {
+    const now = Date.now();
+    await recordPing(randomUUID(), CENTER.lat, CENTER.lng, now);
+    const last = lastPingAt();
+    const zrangeSpy = vi.spyOn(redis, 'zrangebyscore');
+    const pipelineSpy = vi.spyOn(redis, 'pipeline');
+
+    expect(await sweepOnce(last + 76_000)).toBe(0);
+
+    expect(zrangeSpy).not.toHaveBeenCalled();
+    expect(pipelineSpy).not.toHaveBeenCalled();
+    expect(await redis.zcard('riders:seen')).toBe(1);
+  });
+});
+
+describe('idle mode with the 30 min retention', () => {
+  it('still starts 75 s after the last ping, while positions are still stored', async () => {
+    await recordPing(randomUUID(), CENTER.lat, CENTER.lng);
+    const last = lastPingAt();
+
+    expect(ridersActive(last + 75_000)).toBe(true);
+    expect(ridersActive(last + 76_000)).toBe(false);
+    // Nothing removed the position: idle mode does not depend on the store being empty.
+    expect(await redis.zcard('riders:geo')).toBe(1);
   });
 });
