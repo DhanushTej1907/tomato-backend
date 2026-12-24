@@ -17,8 +17,12 @@ import { bearer, tokenFor } from './support/auth.js';
 import { resetDb } from './support/db.js';
 import { insertOffer, insertOrder, insertRestaurant, insertRider, insertUser } from './support/factories.js';
 
-// Replace the dispatch hook with a spy: a fake function that records how it was called.
-vi.mock('../src/modules/dispatch/hooks.js', () => ({ onOrderReady: vi.fn(async () => {}) }));
+// Replace the dispatch hooks with spies: fake functions that record how they were called.
+// The search after freed capacity is tested in accept.test.ts.
+vi.mock('../src/modules/dispatch/hooks.js', () => ({
+  onOrderReady: vi.fn(async () => {}),
+  onCapacityFreed: vi.fn(async () => 0),
+}));
 const readyHook = vi.mocked(onOrderReady);
 
 let app: App;

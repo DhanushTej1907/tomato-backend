@@ -13,6 +13,9 @@ export const longitudeSchema = z.number().min(-180).max(180);
 
 export const riderIdParamsSchema = z.object({ id: z.uuid() });
 
+// /api/riders/:id/offers/:offerId/accept and /decline
+export const offerParamsSchema = z.object({ id: z.uuid(), offerId: z.uuid() });
+
 export const locationBodySchema = z
   .object({
     lat: latitudeSchema.optional(),

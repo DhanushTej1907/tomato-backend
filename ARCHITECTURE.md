@@ -86,7 +86,7 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 5. `createOffer` is one transaction: the **order lock** (`pg_advisory_xact_lock` on the order id), INSERT the PENDING offer with `expires_at = now() + 30 s`, then re-read the order (still READY, no rider) or roll back. `23505` on the per-rider index means "try the next rider"; on the per-order index, "already offered". After the commit an `offer-timeout` job is queued for 30 s + 250 ms.
 6. `offer-timeout` expires the offer only if `expires_at <= now()` by the database clock; if it ran early it re-queues itself for the time left. After expiry it queues `find-rider` with the same round and attempt, so the rider who let it lapse is skipped and the radius stays as wide.
 
-**Nobody available.** `DISPATCH_RETRY_SECONDS` (default `5,10,20,30`): retry after 5, 10 and 20 s while the radius widens, then log `NO_RIDER_AVAILABLE` for ops and retry every 30 s, each time in a new round in which riders asked before may be asked again. A delivery that frees capacity also triggers a search (Prompt 7B). An order is never abandoned.
+**Nobody available.** `DISPATCH_RETRY_SECONDS` (default `5,10,20,30`): retry after 5, 10 and 20 s while the radius widens, then log `NO_RIDER_AVAILABLE` for ops and retry every 30 s, each time in a new round in which riders asked before may be asked again. A delivery, or an accept that leaves the rider room, also triggers a search for waiting orders at once (`searchWaitingOrders`, see below). An order is never abandoned.
 
 **Every decision is logged** with the order id, the reason, and the rider, round and attempt when known (`OFFERED`, `RIDER_BUSY`, `NO_RIDER_RETRY`, `PARKED_RIDERS_IDLE`, `OFFER_EXPIRED`, ...).
 
@@ -106,35 +106,81 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 
 ### Preventing double assignment
 
+`POST /api/riders/:id/offers/:offerId/accept` is `acceptOffer` in `src/modules/dispatch/accept.ts`: one transaction, three guarded UPDATEs, in this order.
+
 ```sql
 BEGIN;
--- 1. The offer is mine, still pending, and inside its 30 seconds
+-- 1. The offer is mine, still pending, and inside its 30 seconds (database clock)
 UPDATE offers SET status = 'ACCEPTED', responded_at = now()
  WHERE id = $offer AND rider_id = $rider
    AND status = 'PENDING' AND expires_at > now()
-RETURNING order_id;                       -- 0 rows: 409 OFFER_EXPIRED
-
+RETURNING order_id;
 -- 2. The order still needs a rider
 UPDATE orders SET rider_id = $rider, assigned_at = now()
- WHERE id = $order AND status = 'READY' AND rider_id IS NULL;
-                                          -- 0 rows: 409 ORDER_ALREADY_ASSIGNED
+ WHERE id = $order AND status = 'READY' AND rider_id IS NULL
+RETURNING *;
 -- 3. The rider has room
 UPDATE riders SET active_load = active_load + 1
- WHERE id = $rider AND active_load < capacity;
-                                          -- 0 rows: 409 RIDER_AT_CAPACITY
+ WHERE id = $rider AND active_load < capacity
+RETURNING active_load, capacity;
 COMMIT;
 ```
 
-Parallel attempts on one row wait for each other. The first commits; the next re-checks its `WHERE`, matches zero rows and rolls back. Constraints back this up if the code ever has a bug:
+Parallel attempts on one row wait for each other. The first commits; the next re-checks its `WHERE` against the new row, matches zero rows and rolls back. So 50 parallel accepts of one offer give one 200 and 49 times 409.
+
+**Zero rows at any step:** roll back, *then* read the rows as they are now to give the real reason. The read only explains; it changes nothing.
+
+| Found | Answer |
+|---|---|
+| no such offer | 404 `OFFER_NOT_FOUND` |
+| the offer was made to another rider | 403 `FORBIDDEN` |
+| offer ACCEPTED (a repeated accept) | 409 `OFFER_ALREADY_ACCEPTED` |
+| offer DECLINED / CANCELLED | 409 `OFFER_DECLINED` / `OFFER_CANCELLED` |
+| offer EXPIRED, or still PENDING past `expires_at` | 409 `OFFER_EXPIRED` |
+| step 2: the order has a rider / is CANCELLED / another status | 409 `ORDER_ALREADY_ASSIGNED` / `ORDER_CANCELLED` / `ORDER_NOT_READY` |
+| step 3 | 409 `RIDER_AT_CAPACITY`; the offer stays PENDING and its timeout moves the order on |
+
+Constraints back this up if the code ever has a bug, and their refusals are 409s, never 500s: `23505` on `offers_one_accepted_per_order` gives `ORDER_ALREADY_ASSIGNED`, and `23514` on `riders_load_check` gives `RIDER_AT_CAPACITY`.
 
 - `offers`: unique `(order_id) WHERE status = 'PENDING'`, unique `(order_id) WHERE status = 'ACCEPTED'`, unique `(rider_id) WHERE status = 'PENDING'`
 - `riders`: `CHECK (active_load BETWEEN 0 AND capacity)`
 
-Redis only helps: it finds nearby riders and holds the jobs. If Redis is wrong, slow or empty, no order is assigned twice.
+The answer is 200 `{"offer_id", "order_id", "status": "ACCEPTED", "order"}`, where `order` is the order JSON with `rider_id` *(default; the brief gives no body)*. After the commit the order's in-memory search is forgotten, and if the rider still has room, `searchWaitingOrders(2)` runs in the background (not awaited, so the accept never waits for Redis): while the rider held a PENDING offer every search skipped them, so waiting orders should not sit until their next retry.
+
+Redis only helps: it finds nearby riders and holds the jobs. If Redis is wrong, slow or empty, no order is assigned twice, and accept never touches Redis at all.
+
+**Decline** (`POST .../decline`, our own endpoint) is one UPDATE with the same guards as step 1, setting `DECLINED`. Zero rows get the same reasons (a repeated decline is 409 `OFFER_DECLINED`). After the commit, `onOfferDeclined` queues `find-rider` at once in the **same round** (so the rider who declined is skipped) with the current search's attempt (so the radius does not shrink back). It answers 200 `{"offer_id", "order_id", "status": "DECLINED"}`. If Redis is down, the reconciler picks the order up: it is READY with no rider and no PENDING offer.
+
+**Capacity back.** DELIVERED and the cancel of an assigned READY order lower `active_load` in the same transaction as their guarded status UPDATE, so a parallel or repeated request, which matches zero rows, changes nothing. The cancel takes `rider_id` from that UPDATE's `RETURNING`, never from an earlier read, so it frees the rider an accept committed a moment before. After the commit, `onCapacityFreed` = `searchWaitingOrders(5)`.
+
+**`searchWaitingOrders(limit)`** (`hooks.ts`). It does nothing in idle mode. Otherwise it reads up to `limit` waiting orders (READY, no rider, no PENDING offer, oldest first) from Postgres, and if none are waiting it sends no Redis command. Each order is queued at once with its current round and attempt (or the next round), **without** the reconciler's 60 s skip, so the new job replaces a retry that may be up to 30 s away. It stops at the first failed add and never throws. The limit bounds the Redis commands per delivery or accept.
+
+#### Locks, and why nothing deadlocks
+
+Lock ranks: the **order lock** (advisory, 1), then **offers** rows (2), **orders** row (3), **riders** row (4). Lock modes matter: a plain `UPDATE` takes FOR NO KEY UPDATE, and a foreign-key check takes FOR KEY SHARE on the row it points to. FOR KEY SHARE conflicts only with FOR UPDATE (and with deleting the row or changing its key, which the app never does).
+
+| Transaction | Locks, in order |
+|---|---|
+| Accept | offer → order → rider (key share, FK check on `orders.rider_id`) → rider |
+| Decline, timeout job | offer |
+| Reconciler `expireOverdueOffers` | several offers in one statement, nothing after |
+| Worker `createOffer` | order lock → new offer + order and rider (key share, FK checks on `offers`) → reads the order without locking |
+| Cancel a READY order | order lock → its PENDING offer (at most one) → order → rider |
+| Other status changes | order (plus key share on it for the `order_events` insert: same transaction, no wait) |
+| DELIVERED | order → rider |
+| Payment webhook | `payment_events` row → order (`FOR UPDATE`) |
+
+A deadlock needs a cycle of waits. Every transaction takes locks in rising rank and never waits for a lower rank than one it holds, so a cycle could only form inside one rank:
+- No transaction holds two order locks, two order rows or two rider rows. Two accepts by a rider with capacity 2 meet only at the rider row, their last lock.
+- Only `expireOverdueOffers` holds several offer rows. Everyone else holds at most one offer and waits only for higher ranks after it. A worker's insert may wait for the reconciler, but the reconciler cannot see the uncommitted new offer, so it never waits back. One reconciler runs at a time.
+- **Foreign-key locks** can only wait for a FOR UPDATE. The only one is the webhook's, on an order row, and nothing takes FOR UPDATE on riders, so the key-share locks on riders never wait. The worker, an accept or a cancel may wait for the webhook at the order row, but the webhook touches neither the order lock nor offers, so it never waits for them. Two webhooks both take `payment_events` before the order.
+- Accept does not take the order lock. It does not need it: its guards are row locks, and only cancel and the worker take that lock, always first.
+
+**Accept racing an admin cancel.** If the accept locks the offer first, the cancel waits there. The accept commits; the cancel's offer UPDATE re-checks, finds ACCEPTED and matches nothing; the cancel cancels the order and its `RETURNING rider_id` names the new rider, who gets the unit back. If the cancel locks the offer first, the accept waits, then finds it CANCELLED: 409 `OFFER_CANCELLED`. Either way `active_load` ends where it started. With a restaurant cancel, `requireNoRider` makes exactly one of the two succeed.
 
 ### A rider accepts after the timeout
 
-They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job has not run yet, because the accept checks `expires_at > now()` itself. An accept and a timeout at the same moment compete for the same offer row, and one wins. The clock is always the database's.
+They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job has not run yet, because the accept checks `expires_at > now()` itself. An accept and a timeout at the same moment compete for the same offer row, and one wins. The clock is always the database's. The timeout job that comes after an accept finds the offer ACCEPTED and does nothing.
 
 ## Rider locations
 

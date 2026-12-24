@@ -1,13 +1,20 @@
 // HTTP only: check the token, validate, call the location store or dispatch, answer.
-// Accept and decline (Prompt 7B) join this file.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { AppError, errorResponseSchema } from '../../lib/errors.js';
 import { assertOwnRider, requireRole } from '../auth/guards.js';
+import { acceptOffer, declineOffer } from '../dispatch/accept.js';
 import { listLiveOffers } from '../dispatch/offers.js';
-import { offersResponseSchema } from '../dispatch/schemas.js';
+import { acceptResponseSchema, declineResponseSchema, offersResponseSchema } from '../dispatch/schemas.js';
+import { formatOrder } from '../orders/service.js';
 import { recordPing } from './location.js';
-import { locationAcceptedSchema, locationBodySchema, pointFromBody, riderIdParamsSchema } from './schemas.js';
+import {
+  locationAcceptedSchema,
+  locationBodySchema,
+  offerParamsSchema,
+  pointFromBody,
+  riderIdParamsSchema,
+} from './schemas.js';
 
 export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
   const app = fastify.withTypeProvider<ZodTypeProvider>();
@@ -80,6 +87,69 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
       assertOwnRider(request.user, request.params.id);
       const live = await listLiveOffers(request.params.id);
       return { offers: live.map((offer) => ({ offer_id: offer.offerId, order_id: offer.orderId })) };
+    },
+  );
+
+  app.post(
+    '/:id/offers/:offerId/accept',
+    {
+      onRequest: requireRole('rider'),
+      schema: {
+        summary: 'Accept an offer',
+        description:
+          'Rider only, and only for the rider id in the token. Assigns the order to this rider if, in one ' +
+          'transaction, the offer is still pending and inside its time (database clock), the order still ' +
+          'has no rider, and the rider is below capacity. Exactly one of any number of parallel accepts wins. ' +
+          'No body. Errors: 404 OFFER_NOT_FOUND; 403 FORBIDDEN (another rider\'s offer or rider id); ' +
+          '409 OFFER_EXPIRED, OFFER_ALREADY_ACCEPTED (a repeated accept), OFFER_DECLINED, OFFER_CANCELLED, ' +
+          'ORDER_ALREADY_ASSIGNED, ORDER_CANCELLED, ORDER_NOT_READY, RIDER_AT_CAPACITY.',
+        tags: ['riders'],
+        security: [{ bearerAuth: [] }],
+        params: offerParamsSchema,
+        response: {
+          200: acceptResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          404: errorResponseSchema,
+          409: errorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      assertOwnRider(request.user, request.params.id);
+      const { offerId, order } = await acceptOffer(request.params.id, request.params.offerId);
+      return { offer_id: offerId, order_id: order.id, status: 'ACCEPTED' as const, order: formatOrder(order) };
+    },
+  );
+
+  app.post(
+    '/:id/offers/:offerId/decline',
+    {
+      onRequest: requireRole('rider'),
+      schema: {
+        summary: 'Decline an offer',
+        description:
+          'Rider only, and only for the rider id in the token. Not in the brief: our own endpoint. Closes the ' +
+          'pending offer and offers the order to the next rider at once. No body. Errors: 404 OFFER_NOT_FOUND; ' +
+          '403 FORBIDDEN; 409 OFFER_EXPIRED, OFFER_ALREADY_ACCEPTED, OFFER_DECLINED (a repeated decline), OFFER_CANCELLED.',
+        tags: ['riders'],
+        security: [{ bearerAuth: [] }],
+        params: offerParamsSchema,
+        response: {
+          200: declineResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          403: errorResponseSchema,
+          404: errorResponseSchema,
+          409: errorResponseSchema,
+        },
+      },
+    },
+    async (request) => {
+      assertOwnRider(request.user, request.params.id);
+      const { offerId, orderId } = await declineOffer(request.params.id, request.params.offerId);
+      return { offer_id: offerId, order_id: orderId, status: 'DECLINED' as const };
     },
   );
 }

@@ -14,6 +14,8 @@ import { findRiderJobId, type FindRiderData } from '../../queue/jobs.js';
 interface Search {
   jobId: string;
   requestedAtMs: number;
+  // The job's round and attempt, so a decline or freed capacity can carry on from them.
+  data: FindRiderData;
 }
 
 const latest = new Map<string, Search>();
@@ -50,7 +52,7 @@ export async function requestSearch(data: FindRiderData, delayMs = 0, nowMs = Da
   // The id is chosen and recorded BEFORE the add: the worker may start the job before
   // this function resumes, and it must already find itself to be the current search.
   const jobId = findRiderJobId(data.orderId);
-  const search: Search = { jobId, requestedAtMs: nowMs };
+  const search: Search = { jobId, requestedAtMs: nowMs, data };
   latest.set(data.orderId, search);
   try {
     await withTimeout(addFindRider(data, jobId, delayMs), ADD_TIMEOUT_MS);
@@ -67,6 +69,11 @@ export async function requestSearch(data: FindRiderData, delayMs = 0, nowMs = Da
 export function isCurrentSearch(orderId: string, jobId: string): boolean {
   const search = latest.get(orderId);
   return !search || search.jobId === jobId;
+}
+
+/** The round and attempt of the order's current search, if this process knows it. */
+export function currentSearchData(orderId: string): FindRiderData | undefined {
+  return latest.get(orderId)?.data;
 }
 
 /** True if a search for this order was requested within RECENT_MS. */
