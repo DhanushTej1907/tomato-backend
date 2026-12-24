@@ -9,7 +9,7 @@ import { AppError } from '../../lib/errors.js';
 import { randomPointNear, type Point } from '../../lib/geo.js';
 import { assertCanWrite } from '../auth/guards.js';
 import type { AuthUser } from '../auth/tokens.js';
-import { onCapacityFreed, onOrderReady } from '../dispatch/hooks.js';
+import { onCapacityFreed, onOrderCancelled, onOrderReady } from '../dispatch/hooks.js';
 import { DEFAULT_DROP_KM, type CreateOrderBody, type OrderResponse } from './schemas.js';
 import { findTransition, transitionOrder, type OrderStatus } from './transitions.js';
 
@@ -286,6 +286,7 @@ export async function changeOrderStatus(
 
   // After the commit, never inside it (CLAUDE.md rule 8).
   if (to === 'READY') await onOrderReady(updated.id);
+  if (to === 'CANCELLED') onOrderCancelled(updated.id);
   // A rider got a unit of capacity back: search at once for orders waiting for one. Only
   // the request that made the change gets here (a repeat or a race loser returned above),
   // so this runs once per freed unit, like the active_load - 1.

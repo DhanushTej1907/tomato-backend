@@ -7,7 +7,7 @@
 import { ridersActive } from '../riders/location.js';
 import { logDecision, logProblem } from './log.js';
 import { ordersNeedingSearch } from './offers.js';
-import { currentSearchData, requestSearch } from './searches.js';
+import { currentSearchData, forgetSearch, requestSearch } from './searches.js';
 
 /**
  * Called once an order has become READY. A job queued before the commit could run before
@@ -19,6 +19,15 @@ export async function onOrderReady(orderId: string): Promise<void> {
   } catch (error) {
     logProblem({ orderId, reason: (error as Error).message }, 'dispatch: could not queue the search; the reconciler will');
   }
+}
+
+/**
+ * Called once an order has been cancelled: it needs no more searching, so this process
+ * forgets its search for it now instead of keeping the entry until it is pruned. A job
+ * already queued for it stops by itself when it finds the order not READY.
+ */
+export function onOrderCancelled(orderId: string): void {
+  forgetSearch(orderId);
 }
 
 /**

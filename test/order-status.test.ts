@@ -22,6 +22,7 @@ import { insertOffer, insertOrder, insertRestaurant, insertRider, insertUser } f
 vi.mock('../src/modules/dispatch/hooks.js', () => ({
   onOrderReady: vi.fn(async () => {}),
   onCapacityFreed: vi.fn(async () => 0),
+  onOrderCancelled: vi.fn(() => {}),
 }));
 const readyHook = vi.mocked(onOrderReady);
 

@@ -6,8 +6,15 @@
 // find-rider job that is no longer the latest one stops at once (SUPERSEDED).
 //
 // This is only about wasted work. Correctness never depends on it: two searches running at
-// once are still stopped by the unique indexes on offers. After a restart the map is
-// empty, and every job counts as current until a new request is made.
+// once are still stopped by the unique indexes on offers.
+//
+// Each process has its own map, and during a deploy two processes share one queue. So a job
+// is superseded only if THIS process queued it and has since queued a newer search for the
+// order. A job some other process queued is current here, the same as every job after a
+// restart, when the map is empty. Comparing against "our latest job id" alone is not enough:
+// if process A queued J1 and process B, after running J1, queued J2, then A would drop J2
+// as superseded, and with B never seeing it again the order would wait 60 s or more for
+// the reconciler. The race test with two server processes caught exactly that.
 import { addFindRider } from '../../queue/queue.js';
 import { findRiderJobId, type FindRiderData } from '../../queue/jobs.js';
 
@@ -16,6 +23,9 @@ interface Search {
   requestedAtMs: number;
   // The job's round and attempt, so a decline or freed capacity can carry on from them.
   data: FindRiderData;
+  // Job ids this process queued for the order earlier and then replaced by a newer one,
+  // with the time each was replaced. Only these are SUPERSEDED.
+  replaced: Map<string, number>;
 }
 
 const latest = new Map<string, Search>();
@@ -30,8 +40,15 @@ export const ADD_TIMEOUT_MS = 2_000;
 // presumed lost (Redis was flushed or failed over) and the reconciler queues a new one.
 export const RECENT_MS = 60_000;
 
-// Entries older than this are dropped, so the map does not grow with every order ever seen.
-const FORGET_AFTER_MS = 10 * 60_000;
+// Entries untouched for this long are dropped, so the map does not grow with every order
+// ever seen, including orders another process assigned or cancelled, which this one never
+// hears about. Must stay well above RECENT_MS, which reads these entries.
+export const FORGET_AFTER_MS = 5 * 60_000;
+
+// A replaced job id is remembered this long. By then the job has run (its delay is at most
+// 30 s, plus BullMQ's retries 1 s and 2 s apart) or was lost, which the reconciler handles.
+// Without a limit, an order waiting a long time for a rider would add one id every 30 s.
+export const REPLACED_KEEP_MS = 2 * 60_000;
 
 /** Rejects if `promise` has not settled after `ms`. The late result is ignored. */
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -52,7 +69,13 @@ export async function requestSearch(data: FindRiderData, delayMs = 0, nowMs = Da
   // The id is chosen and recorded BEFORE the add: the worker may start the job before
   // this function resumes, and it must already find itself to be the current search.
   const jobId = findRiderJobId(data.orderId);
-  const search: Search = { jobId, requestedAtMs: nowMs, data };
+  const previous = latest.get(data.orderId);
+  const replaced = new Map(previous?.replaced);
+  if (previous) replaced.set(previous.jobId, nowMs);
+  for (const [oldJobId, replacedAtMs] of replaced) {
+    if (nowMs - replacedAtMs > REPLACED_KEEP_MS) replaced.delete(oldJobId);
+  }
+  const search: Search = { jobId, requestedAtMs: nowMs, data, replaced };
   latest.set(data.orderId, search);
   try {
     await withTimeout(addFindRider(data, jobId, delayMs), ADD_TIMEOUT_MS);
@@ -65,10 +88,12 @@ export async function requestSearch(data: FindRiderData, delayMs = 0, nowMs = Da
   }
 }
 
-/** True if this find-rider job is the order's current search, or nothing is known (after a restart). */
+/**
+ * False only if this process queued the job and has since queued a newer search for the
+ * order. A job from another process, or from before a restart, counts as current.
+ */
 export function isCurrentSearch(orderId: string, jobId: string): boolean {
-  const search = latest.get(orderId);
-  return !search || search.jobId === jobId;
+  return !latest.get(orderId)?.replaced.has(jobId);
 }
 
 /** The round and attempt of the order's current search, if this process knows it. */
@@ -97,4 +122,11 @@ export function pruneSearches(nowMs = Date.now()): void {
 /** Tests only: as if the process had just started. */
 export function resetSearchesForTests(): void {
   latest.clear();
+}
+
+/** Tests only: how many orders and replaced job ids this process remembers. */
+export function searchMemoryForTests(): { orders: number; replacedIds: number } {
+  let replacedIds = 0;
+  for (const search of latest.values()) replacedIds += search.replaced.size;
+  return { orders: latest.size, replacedIds };
 }

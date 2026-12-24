@@ -80,7 +80,7 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 `src/queue/` holds everything BullMQ-specific (one queue, `dispatch`, with jobs `find-rider` and `offer-timeout`), so it can be replaced. `src/modules/dispatch/` holds the decisions. The worker runs in the API process, 5 jobs at a time.
 
 1. The restaurant marks the order READY. After the commit, `onOrderReady` queues `find-rider {orderId, round: 1, attempt: 0}` and records it in memory as the order's current search (`searches.ts`).
-2. The worker stops if the job is no longer the order's current search (`SUPERSEDED`), or if the order is not READY, has a rider, or has a PENDING offer.
+2. The worker stops if this process queued the job and has since queued a newer search for the order (`SUPERSEDED`), or if the order is not READY, has a rider, or has a PENDING offer. A job queued by another process counts as current: during a deploy two processes share the queue, and comparing only against "my latest job" would drop the other process's newer job and strand the order (the two-process race test caught this). Replaced job ids are kept 2 minutes; an order's entry goes on accept, on cancel, when a job finds the order closed, and after 5 minutes untouched.
 3. `findNearby` lists online riders around the restaurant, nearest first. The radius is 3, 5, then 8 km by attempt in round 1, and always 8 km from round 2 on (`radiusKmFor`), so it never shrinks.
 4. One Postgres query keeps riders who are ACTIVE, below capacity, hold no PENDING offer and were not asked about this order in this round. The order is kept, so the score is distance (batching changes this).
 5. `createOffer` is one transaction: the **order lock** (`pg_advisory_xact_lock` on the order id), INSERT the PENDING offer with `expires_at = now() + 30 s`, then re-read the order (still READY, no rider) or roll back. `23505` on the per-rider index means "try the next rider"; on the per-order index, "already offered". After the commit an `offer-timeout` job is queued for 30 s + 250 ms.
@@ -299,7 +299,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 |---|---|---|---|
 | One process for API, worker and SSE | free, simple to deploy | they share CPU and restart together | split the worker out |
 | Postgres guards, not a Redis lock, for correctness | safe if Redis fails | a short row lock per accept | same design |
-| Current search per order kept in memory | no Redis commands | a second instance would not see it (only wasted work, never a double offer) | keep it in Redis |
+| Current search per order kept in memory | no Redis commands | with two instances (a deploy) two retry chains can run for one order for a while: wasted work, never a double offer, never a stranded order | keep it in Redis |
 | One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
 | SSE hub and rate limits in memory | no Redis commands spent | one instance only | Redis pub/sub and shared counters |
 | BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |
