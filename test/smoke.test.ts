@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
 import { closeDb } from '../src/db/client.js';
+import { closeRedis } from '../src/redis.js';
 import { seedTestLogins } from '../src/modules/auth/test-logins.js';
 import { runSmokeChecks } from '../scripts/smoke-checks.js';
 import { resetDb } from './support/db.js';
@@ -22,6 +23,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   await closeDb();
+  await closeRedis();
 });
 
 it('passes every smoke check against a running server', async () => {
@@ -29,7 +31,7 @@ it('passes every smoke check against a running server', async () => {
 
   const failed = results.filter((result) => !result.ok);
   expect(failed).toEqual([]);
-  expect(results.map((result) => result.name)).toHaveLength(8);
+  expect(results.map((result) => result.name)).toHaveLength(9);
 });
 
 it('says the seed has not run when the README login is missing', async () => {

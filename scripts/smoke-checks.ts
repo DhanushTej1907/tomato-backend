@@ -135,6 +135,7 @@ export async function runSmokeChecks(baseUrl: string): Promise<CheckResult[]> {
 
   let customerToken: string | undefined;
   let restaurantId: string | undefined;
+  let rider: { id: string; token: string } | undefined;
   await check('POST /api/eval/actors', async () => {
     const reply = await call(baseUrl, 'POST', '/api/eval/actors', {
       body: { riders: 1, restaurants: 1, customers: 1, near: { lat: 12.97, lng: 77.59 }, rider_capacity: 2 },
@@ -146,8 +147,26 @@ export async function runSmokeChecks(baseUrl: string): Promise<CheckResult[]> {
     }
     customerToken = customers[0].token;
     restaurantId = restaurants[0].id;
+    rider = riders[0];
     return `rider ${riders[0].id} (capacity ${riders[0].capacity}), restaurant ${restaurantId}`;
   });
+
+  // Proves Redis works on the server: a ping is a Redis write and nothing else.
+  const locationCheck = 'POST /api/riders/:id/location';
+  if (!rider) {
+    skip(locationCheck, 'no rider token from /api/eval/actors');
+  } else {
+    const { id, token } = rider;
+    await check(locationCheck, async () => {
+      const reply = await call(baseUrl, 'POST', `/api/riders/${id}/location`, {
+        headers: { authorization: `Bearer ${token}` },
+        body: { lat: 12.97, lng: 77.59 },
+      });
+      if (reply.status === 503) throw new Error('503: the server cannot reach Redis. Check REDIS_URL');
+      if (reply.status !== 202) throw new Error(unexpected(reply));
+      return '202, stored in Redis';
+    });
+  }
 
   let orderId: string | undefined;
   const orderCheck = 'POST /api/orders twice with one Idempotency-Key';

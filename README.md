@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`) and the signed payment webhook (`POST /api/payments/webhook`).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`) and rider location pings (`POST /api/riders/:id/location`).
 
 ## Orders
 
@@ -28,6 +28,12 @@ npm run pay -- <order_id> <amount_rupees> --url https://example.onrender.com   #
 ```
 
 It reads the secret from `.env`, so to pay on another server `.env` must hold that server's secret.
+
+## Rider locations
+
+A rider sends `POST /api/riders/:id/location` about every 5 seconds with their own rider token and the body `{"lat": 12.9716, "lng": 77.5946}` (`latitude`/`longitude` also work). The answer is 202 `{"received": true}`. Positions live only in Redis, one entry per rider; a rider with no ping for 60 seconds is offline and gets no offers. Another rider's id gives 403, bad coordinates 400, and 503 `LOCATION_UNAVAILABLE` means Redis is unreachable. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Rider locations".
+
+To see what Redis holds locally: `docker compose exec redis redis-cli ZRANGE riders:seen 0 -1 WITHSCORES` (rider ids with the time of their last ping, in milliseconds).
 
 ## Prerequisites
 
@@ -140,3 +146,4 @@ Every error has the same shape, whatever went wrong:
 | Order state machine | Wrote the transition table, the one `transitionOrder` function (guarded UPDATE + event in one transaction), `POST /api/orders/:id/status`, the cancellation rules with lock order offers, orders, riders, the dispatch hook, and 70 tests (every legal move, all 23 illegal pairs, wrong roles, parallel cancels) | Reviewed the table before the code; decided admins may also cancel PLACED and ACCEPTED orders, and that the loser of a race gets 200 when the order already has the status it asked for |
 | Payment webhook | Wrote `POST /api/payments/webhook` (raw body for that route only, HMAC check with `timingSafeEqual`, 300 s window, event id recorded once with `ON CONFLICT DO NOTHING`), the `applySuccessfulPayment` policy function, the `scripts/pay.ts` mock provider and 24 tests (forged, stale and replayed events, 10 parallel copies, wrong amount, unknown order) | Chose 400 for every signature failure and 200 with a `result` field for verified events that cannot accept the order; added the rule that a correct payment for a cancelled order is marked `REFUND_PENDING`; read and approved the plan |
 | First deploy | Checked the current Render, Neon and Upstash docs; wrote `render.yaml` (migrate and seed in the build, plain `node` start), `DEPLOY.md`, the `scripts/smoke.ts` check with its test, and a Postgres pool error handler | Approved the plan; added the seed to the build, the README-login smoke check and the 0.0.0.0/PORT check |
+| Rider locations | Wrote the Redis client, `POST /api/riders/:id/location` (one pipeline: `GEOADD` + `ZADD`, no Postgres), the location store (`recordPings`, `findNearby`, `getPosition`, `removeStale`), the 15 s sweeper that sleeps when no rider is active, starting positions for eval riders, a smoke check, and 26 tests with an injected clock; checked by hand that a stopped or paused Redis gives 503 within about 2 s | Approved the plan after adding: 503 (not 500) with a 2 s command timeout when Redis is down or slow, eval still returning actors if Redis fails, no Redis commands for empty lists, `latitude`/`longitude` as aliases, and the note that one ping costs 2 Redis commands |

@@ -2,10 +2,15 @@
 // deploy. Render sends SIGTERM before it stops the old instance; Ctrl+C sends SIGINT.
 import { buildApp } from './app.js';
 import { config } from './config.js';
+import { closeDb } from './db/client.js';
+import { startLocationSweeper } from './modules/riders/sweeper.js';
+import { closeRedis } from './redis.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 const app = await buildApp();
+// Background work lives here, not in buildApp(), so tests that build an app run none of it.
+const stopSweeper = startLocationSweeper(app.log);
 
 let shuttingDown = false;
 
@@ -24,9 +29,12 @@ async function shutdown(signal: string) {
   forceExit.unref();
 
   try {
-    // Stops accepting new requests, lets in-flight ones finish, then runs every onClose
-    // hook. Later prompts close Postgres, Redis and the dispatch worker in those hooks.
+    stopSweeper();
+    // Stops accepting new requests and lets in-flight ones finish. Only then close the
+    // connections those requests were using. (The dispatch worker joins this in Prompt 7A.)
     await app.close();
+    await closeRedis();
+    await closeDb();
     process.exit(0);
   } catch (error) {
     app.log.error({ err: error }, 'error during shutdown');

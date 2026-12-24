@@ -39,7 +39,7 @@ Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an 
 
 **Trade-off:** tokens are not looked up per request, so a token stays valid until it expires even if its user is removed. Fine for this contest; a larger system would add short expiry plus refresh tokens, or a revocation list.
 
-**Test actors.** `POST /api/eval/actors` (only when `EVAL_ENABLED=true`, otherwise the route does not exist and answers 404) creates new password-less users in one transaction with one multi-row INSERT per table, and returns 200 with a token each. It never creates an admin and never touches existing users. Restaurants are placed at random within 2 km of `near`; riders get a starting position in Redis with the location module (Prompt 6). Returned ids: rider id, restaurant id, and user id for customers.
+**Test actors.** `POST /api/eval/actors` (only when `EVAL_ENABLED=true`, otherwise the route does not exist and answers 404) creates new password-less users in one transaction with one multi-row INSERT per table, and returns 200 with a token each. It never creates an admin and never touches existing users. Restaurants are placed at random within 2 km of `near`. After the commit, every rider gets a random starting position within 2 km of `near`, in one Redis pipeline, so they can get offers for 60 s before their first ping. If that Redis write fails, the error is logged and the actors are still returned: they exist, and each rider appears with their first ping. `near.lat` must be within ±85.05° (the Redis GEO limit, see "Rider locations"). Returned ids: rider id, restaurant id, and user id for customers.
 
 ## Order lifecycle
 
@@ -121,11 +121,22 @@ They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job
 
 ## Rider locations
 
-Each ping is one Redis round trip: `GEOADD riders:geo` and `ZADD riders:seen <time>`. Postgres is not touched. A new position replaces the old one, so memory stays flat at one entry per rider.
+`src/modules/riders/location.ts` is the whole store; `POST /api/riders/:id/location` and eval write through it, and dispatch and tracking read through it.
 
-**Offline.** A rider whose last ping is over 60 s old is skipped by every search. A sweeper also removes stale riders every 15 s while any are active.
+**A ping** (`{"lat", "lng"}`, or the aliases `latitude`/`longitude`, since the brief gives no body) is checked, then sent as one pipeline: `GEOADD riders:geo` and `ZADD riders:seen <time in ms>`. That is **one round trip but two Redis commands**, and Upstash bills commands: 100 riders pinging every 5 s is 40 commands a second, 4,800 for a 2-minute grading run. Postgres is not touched: the signed token already proves the rider id. A new position replaces the old one, so memory stays flat at one entry per rider. The answer is 202 `{"received": true}`.
 
-**Scaling.** 50,000 orders a day needs roughly 2,000 riders at peak *(estimate)*, which is 400 pings a second and well within one Redis. After that: run more API instances, split the GEO key by zone, then buffer pings in a stream if history is needed.
+- **Pipeline, not MULTI.** A pipeline only batches the round trip; it is not atomic. If `GEOADD` lands and `ZADD` fails, the rider has a new position with an old time, so searches treat them as offline until the next ping. That is the safe direction, so a transaction is not worth it.
+- **Latitude limit.** Redis GEO cannot store latitudes beyond ±85.05112878, so the schema refuses them with 400 instead of letting Redis fail.
+- **Redis down or slow.** The client gives up after 2 s (`commandTimeout`, one retry), and the ping gets 503 `LOCATION_UNAVAILABLE`. The rider app simply sends the next ping. `/health` is unaffected.
+- **Trade-off:** a rider marked INACTIVE in Postgres can still ping. Dispatch reads the riders row before offering, so it is skipped there.
+
+**Search.** `findNearby` runs `GEOSEARCH ... BYRADIUS ... ASC WITHDIST`, then one `ZMSCORE` for the last-seen times of everyone found: two round trips, nearest first. Nobody in range means no `ZMSCORE` at all.
+
+**Offline.** A rider whose last ping is 60 s old or more (`RIDER_OFFLINE_SECONDS`) is skipped by every search, whether or not the sweeper has removed them yet. Last-seen times use the app clock, not the database clock: they only decide who is *offered* an order, and the Postgres guards still decide who gets it.
+
+**Sweeper.** Every 15 s, `removeStale` reads riders older than 60 s and removes them from both keys. It runs only while a ping arrived in the last 75 s (60 + one interval, so one last sweep follows the final ping), and that check is in memory, so an idle server sends Upstash nothing. The read and the delete are not atomic: a rider who pings in between is removed, and invisible until their next ping 5 s later. Harmless, because the sweeper only frees memory. It starts in `server.ts`, not `buildApp()`, so tests never run it in the background.
+
+**Scaling.** 50,000 orders a day needs roughly 2,000 riders at peak *(estimate)*, which is 400 pings a second (800 commands) and well within one Redis. After that: run more API instances, split the GEO key by zone, then buffer pings in a stream if history is needed.
 
 ## Live tracking and ETA
 

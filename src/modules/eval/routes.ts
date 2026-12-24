@@ -16,14 +16,14 @@ export async function evalRoutes(fastify: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Create test riders, restaurants and customers, with tokens',
         description:
-          'Test hook for automated graders. No token needed. Restaurants are placed within about 2 km of `near`. Only available when EVAL_ENABLED=true.',
+          'Test hook for automated graders. No token needed. Restaurants are placed within about 2 km of `near`, and each rider gets a starting position within about 2 km of `near`, so they can get offers for 60 s before their first ping. Only available when EVAL_ENABLED=true.',
         tags: ['eval'],
         body: createActorsBodySchema,
         response: { 200: createActorsResponseSchema, 400: errorResponseSchema },
       },
     },
     async (request) => {
-      const created = await createActors(request.body);
+      const created = await createActors(request.body, request.log);
       // Signing is synchronous and takes microseconds per token (HMAC-SHA256).
       const sign = (claims: TokenClaims) => app.jwt.sign(claims);
       return {

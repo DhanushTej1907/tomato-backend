@@ -3,10 +3,12 @@
 // environment is applied; it takes the URL from test-env.ts instead.
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { Redis } from 'ioredis';
 import pg from 'pg';
-import { TEST_DATABASE_URL } from './test-env.js';
+import { TEST_DATABASE_URL, TEST_REDIS_URL } from './test-env.js';
 
 export async function setup(): Promise<void> {
+  await checkRedis();
   const url = new URL(TEST_DATABASE_URL);
   const dbName = url.pathname.slice(1);
 
@@ -48,5 +50,31 @@ export async function setup(): Promise<void> {
     await migrate(drizzle(pool), { migrationsFolder: 'drizzle' });
   } finally {
     await pool.end();
+  }
+}
+
+/**
+ * Fails fast with a clear message if the local Redis is not running. Without this, every
+ * test that uses Redis would wait for its command timeout and fail with a vague error.
+ */
+async function checkRedis(): Promise<void> {
+  // No reconnects, no retries: one try, answered within 2 s either way.
+  const client = new Redis(TEST_REDIS_URL, {
+    lazyConnect: true,
+    connectTimeout: 2_000,
+    maxRetriesPerRequest: 0,
+    retryStrategy: () => null,
+  });
+  client.on('error', () => {
+    // Reported by the catch below.
+  });
+  try {
+    await client.ping();
+  } catch (error) {
+    throw new Error(
+      `Cannot reach the local Redis (${(error as Error).message}). Is Docker running? Run: docker compose up -d`,
+    );
+  } finally {
+    client.disconnect();
   }
 }

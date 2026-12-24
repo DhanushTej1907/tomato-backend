@@ -1,6 +1,7 @@
 // POST /api/eval/actors, with exactly the field names the brief gives (docs/BRIEF.md,
 // "Test hooks"). The graders' tests depend on these names, so do not rename them.
 import { z } from 'zod';
+import { latitudeSchema, longitudeSchema } from '../riders/schemas.js';
 
 // Caps per call, so one request cannot fill the database. The graders' run needs about
 // 100 riders and a few restaurants and customers.
@@ -16,9 +17,8 @@ export const createActorsBodySchema = z
     riders: count(EVAL_MAX.riders),
     restaurants: count(EVAL_MAX.restaurants),
     customers: count(EVAL_MAX.customers),
-    near: z
-      .object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) })
-      .default(DEFAULT_NEAR),
+    // Riders are stored in Redis GEO, so near uses its latitude limit (±85.05°).
+    near: z.object({ lat: latitudeSchema, lng: longitudeSchema }).default(DEFAULT_NEAR),
     rider_capacity: z.number().int().min(1).max(10).default(2),
   })
   .meta({

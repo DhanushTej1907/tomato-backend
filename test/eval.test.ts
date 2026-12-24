@@ -1,11 +1,14 @@
 import { inArray } from 'drizzle-orm';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
 import { closeDb, db } from '../src/db/client.js';
 import { restaurants, riders } from '../src/db/schema.js';
 import { haversineKm } from '../src/lib/geo.js';
+import { findNearby } from '../src/modules/riders/location.js';
+import { closeRedis, redis } from '../src/redis.js';
 import { bearer } from './support/auth.js';
 import { resetDb } from './support/db.js';
+import { resetRedis } from './support/redis.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NEAR = { lat: 12.9716, lng: 77.5946 };
@@ -20,9 +23,14 @@ beforeAll(async () => {
 afterAll(async () => {
   await app.close();
   await closeDb();
+  await closeRedis();
 });
 
-beforeEach(resetDb);
+beforeEach(async () => {
+  await resetDb();
+  await resetRedis();
+});
+afterEach(() => vi.restoreAllMocks());
 
 const createActors = (payload: object) =>
   app.inject({ method: 'POST', url: '/api/eval/actors', payload });
@@ -84,6 +92,32 @@ describe('POST /api/eval/actors', () => {
     }
   });
 
+  it('gives every rider a starting position near "near", so they are online at once', async () => {
+    const body = (await createActors({ riders: 25, near: NEAR })).json();
+
+    const found = await findNearby(NEAR.lat, NEAR.lng, 3);
+
+    expect(found.map((r) => r.riderId).sort()).toEqual(body.riders.map((r: { id: string }) => r.id).sort());
+    expect(found.every((r) => r.distanceKm <= 2.01)).toBe(true);
+  });
+
+  it('still returns every actor when Redis fails after the commit', async () => {
+    vi.spyOn(redis, 'pipeline').mockImplementation(() => {
+      throw new Error('Connection is closed');
+    });
+
+    const res = await createActors({ riders: 3, customers: 1, near: NEAR });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.riders).toHaveLength(3);
+    const riderRows = await db
+      .select()
+      .from(riders)
+      .where(inArray(riders.id, body.riders.map((r: { id: string }) => r.id)));
+    expect(riderRows).toHaveLength(3);
+  });
+
   it('uses defaults for missing fields and ignores unknown ones', async () => {
     const res = await createActors({ riders: 1, surprise: 'ignored' });
 
@@ -97,10 +131,13 @@ describe('POST /api/eval/actors', () => {
   it('refuses counts above the maximum, and bad coordinates, with 400', async () => {
     const tooMany = await createActors({ riders: 501 });
     const badNear = await createActors({ riders: 1, near: { lat: 91, lng: 0 } });
+    // Riders go into Redis GEO, which cannot store latitudes beyond ±85.05°.
+    const beyondGeoLimit = await createActors({ riders: 1, near: { lat: 86, lng: 0 } });
 
     expect(tooMany.statusCode).toBe(400);
     expect(tooMany.json().error.code).toBe('VALIDATION_ERROR');
     expect(badNear.statusCode).toBe(400);
+    expect(beyondGeoLimit.statusCode).toBe(400);
   });
 
   it('is in /docs, with the brief field names', async () => {

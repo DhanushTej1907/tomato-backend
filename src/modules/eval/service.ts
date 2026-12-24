@@ -2,14 +2,17 @@
 // (they use the returned token instead), so this endpoint never gives access to anyone
 // who already exists, and it never creates an admin.
 import { randomUUID } from 'node:crypto';
+import type { FastifyBaseLogger } from 'fastify';
 import { db } from '../../db/client.js';
 import { restaurants, riders, users } from '../../db/schema.js';
-import { randomPointNear } from '../../lib/geo.js';
+import { randomPointNear, type Point } from '../../lib/geo.js';
 import { NO_LOGIN_PASSWORD_HASH } from '../auth/service.js';
 import { claimsFor, type Role, type TokenClaims } from '../auth/tokens.js';
+import { recordPings } from '../riders/location.js';
+import { MAX_GEO_LATITUDE } from '../riders/schemas.js';
 import type { CreateActorsInput } from './schemas.js';
 
-// Restaurants are placed within this distance of "near".
+// Restaurants and riders are placed within this distance of "near".
 const SPREAD_KM = 2;
 
 export interface CreatedActors {
@@ -34,7 +37,13 @@ function newUser(role: Role, n: number) {
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
 
-export async function createActors(input: CreateActorsInput): Promise<CreatedActors> {
+/** A random point near "near". Close to ±85° the spread could step past the Redis GEO limit, so latitude is clamped. */
+function startingPoint(near: Point): Point {
+  const point = randomPointNear(near, SPREAD_KM);
+  return { lat: Math.min(MAX_GEO_LATITUDE, Math.max(-MAX_GEO_LATITUDE, point.lat)), lng: point.lng };
+}
+
+export async function createActors(input: CreateActorsInput, log: FastifyBaseLogger): Promise<CreatedActors> {
   const riderUsers = range(input.riders).map((n) => newUser('rider', n));
   const restaurantUsers = range(input.restaurants).map((n) => newUser('restaurant', n));
   const customerUsers = range(input.customers).map((n) => newUser('customer', n));
@@ -60,6 +69,19 @@ export async function createActors(input: CreateActorsInput): Promise<CreatedAct
       if (riderRows.length > 0) await tx.insert(riders).values(riderRows);
       if (restaurantRows.length > 0) await tx.insert(restaurants).values(restaurantRows);
     });
+  }
+
+  // Give every rider a starting position (docs/BRIEF.md, U7), so they can get offers for
+  // 60 s before their first ping. One pipeline for all of them, after the commit: Postgres
+  // holds the facts, Redis only helps. If Redis fails here, the actors still exist, so we
+  // log it and return them anyway; each rider appears with their first ping.
+  try {
+    await recordPings(riderRows.map((row) => ({ riderId: row.id, ...startingPoint(input.near) })));
+  } catch (error) {
+    log.error(
+      { riders: riderRows.length, reason: (error as Error).message },
+      'could not record starting positions; riders will appear with their first ping',
+    );
   }
 
   // The id each list returns is the one other routes take: /api/riders/:id is the rider id,

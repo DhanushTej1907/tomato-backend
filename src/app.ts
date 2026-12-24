@@ -19,6 +19,7 @@ import { formatUser } from './modules/auth/tokens.js';
 import { evalRoutes } from './modules/eval/routes.js';
 import { orderRoutes } from './modules/orders/routes.js';
 import { paymentRoutes } from './modules/payments/routes.js';
+import { riderRoutes } from './modules/riders/routes.js';
 
 /** Hides the value of ?token=... so tokens never reach the logs (CLAUDE.md, "Security"). */
 function maskTokenInUrl(url: string): string {
@@ -121,6 +122,7 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED }: BuildAppOp
 
   await app.register(authRoutes, { prefix: '/api/auth' });
   await app.register(orderRoutes, { prefix: '/api/orders' });
+  await app.register(riderRoutes, { prefix: '/api/riders' });
   // Its own plugin scope: it reads raw bytes instead of JSON, and only it does.
   await app.register(paymentRoutes, { prefix: '/api/payments' });
   if (evalEnabled) {
