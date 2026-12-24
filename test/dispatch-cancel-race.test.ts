@@ -1,14 +1,14 @@
 // A cancel of a READY order racing the worker that is creating an offer for it. Both take
 // the order lock first (src/db/locks.ts), so one runs entirely before the other.
-import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
-import { closeDb, db, pool } from '../src/db/client.js';
+import { closeDb, pool } from '../src/db/client.js';
 import { createOffer, listLiveOffers } from '../src/modules/dispatch/offers.js';
 import { bearer, tokenFor } from './support/auth.js';
 import { resetDb } from './support/db.js';
 import { offersFor, sleep } from './support/dispatch.js';
 import { insertOrder, insertRestaurant, insertRider, insertUser } from './support/factories.js';
+import { expectNoInvariantBreaks } from './support/invariants.js';
 
 let app: App;
 
@@ -44,14 +44,6 @@ async function readyOrderWithParties() {
 
 const cancel = (token: string, orderId: string) =>
   app.inject({ method: 'POST', url: `/api/orders/${orderId}/status`, headers: bearer(token), payload: { status: 'CANCELLED' } });
-
-/** Offers left PENDING on an order that is not READY with no rider. Must always be 0. */
-async function deadPendingOffers(): Promise<number> {
-  const result = await db.execute<{ count: number }>(sql`
-    SELECT count(*)::int AS count FROM offers JOIN orders ON orders.id = offers.order_id
-    WHERE offers.status = 'PENDING' AND (orders.status <> 'READY' OR orders.rider_id IS NOT NULL)`);
-  return result.rows[0]!.count;
-}
 
 describe('cancel racing the worker', () => {
   it('the worker waits for the order lock; a cancel that got it first means no offer at all', async () => {
@@ -105,6 +97,7 @@ describe('cancel racing the worker', () => {
       expect(['OFFERED', 'ORDER_GONE']).toContain(offerResult.kind);
       expect(await listLiveOffers(rider.id)).toEqual([]);
     }
-    expect(await deadPendingOffers()).toBe(0);
+    // Includes pendingOnClosedOrder: no PENDING offer was left on a cancelled order.
+    await expectNoInvariantBreaks();
   }, 30_000);
 });

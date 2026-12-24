@@ -16,6 +16,7 @@ import { bearer, tokenFor } from './support/auth.js';
 import { resetDb } from './support/db.js';
 import { pingAt, resetDispatchMemory, sleep, waitFor } from './support/dispatch.js';
 import { insertOffer, insertOrder, insertRestaurant, insertRider, insertUser } from './support/factories.js';
+import { expectNoInvariantBreaks, openOrdersOf } from './support/invariants.js';
 import { resetRedis } from './support/redis.js';
 
 // addFindRider is wrapped in a spy that behaves like the real one unless a test says otherwise.
@@ -97,26 +98,6 @@ const loadOf = async (riderId: string) =>
 const orderRow = async (orderId: string) => (await db.select().from(orders).where(eq(orders.id, orderId)))[0]!;
 const offerRow = async (offerId: string) => (await db.select().from(offers).where(eq(offers.id, offerId)))[0]!;
 
-/** The rider's open orders: READY or PICKED_UP with their rider_id. active_load must always equal this. */
-async function openOrdersOf(riderId: string): Promise<number> {
-  const result = await db.execute<{ count: number }>(sql`
-    SELECT count(*)::int AS count FROM orders
-    WHERE rider_id = ${riderId} AND status IN ('READY', 'PICKED_UP')`);
-  return result.rows[0]!.count;
-}
-
-/** The two invariants of dispatch, over the whole database. Both must always be 0. */
-async function invariantBreaks() {
-  const doubleAccepted = await db.execute<{ count: number }>(sql`
-    SELECT count(*)::int AS count FROM (
-      SELECT order_id FROM offers WHERE status = 'ACCEPTED' GROUP BY order_id HAVING count(*) > 1) AS doubled`);
-  const loadMismatch = await db.execute<{ count: number }>(sql`
-    SELECT count(*)::int AS count FROM riders
-    WHERE active_load <> (SELECT count(*) FROM orders
-                          WHERE orders.rider_id = riders.id AND orders.status IN ('READY', 'PICKED_UP'))`);
-  return { doubleAccepted: doubleAccepted.rows[0]!.count, loadMismatch: loadMismatch.rows[0]!.count };
-}
-
 /** READY orders with no rider and no offer, waiting for a search. The first is the oldest (ready_at). */
 async function waitingOrders(n: number) {
   const restaurant = await insertRestaurant();
@@ -197,7 +178,7 @@ describe('accepting an offer', () => {
     }
     expect((await orderRow(order.id)).riderId).toBe(rider.id);
     expect(await loadOf(rider.id)).toBe(1);
-    expect(await invariantBreaks()).toEqual({ doubleAccepted: 0, loadMismatch: 0 });
+    await expectNoInvariantBreaks();
   });
 
   it("refuses: unknown offer 404, another rider's offer 403, another rider's id 403, a bad id 400, no token 401", async () => {
@@ -339,35 +320,101 @@ describe('declining an offer', () => {
   });
 });
 
+describe('accept racing the offer-timeout job', () => {
+  // The offer ends 35 ms after it is made; the accept and the timeout job each start after a
+  // random 0-40 ms (the accept also spends a few ms on HTTP and the token check). So some
+  // accepts land before the end and some after, and the timeout job sometimes runs early (it
+  // then answers NOT_DUE and requeues itself).
+  const OFFER_LIFE_MS = 35;
+  const SPREAD_MS = 40;
+
+  it('100 rounds at the deadline: always exactly one winner, and never an accept after the end', async () => {
+    const outcomes = { acceptWon: 0, timeoutWon: 0, timeoutRanEarly: 0 };
+    for (let round = 0; round < 100; round++) {
+      const restaurant = await insertRestaurant();
+      const order = await insertOrder({ restaurantId: restaurant.id, status: 'READY', paymentStatus: 'PAID' });
+      const rider = await insertRider();
+      const offer = await insertOffer({
+        orderId: order.id,
+        riderId: rider.id,
+        expiresAt: sql`now() + ${OFFER_LIFE_MS} * interval '1 millisecond'`,
+      });
+      const job = { offerId: offer.id, orderId: order.id, round: 1, attempt: 0 };
+
+      const [acceptRes] = await Promise.all([
+        sleep(Math.random() * SPREAD_MS).then(() => accept(rider, offer.id)),
+        sleep(Math.random() * SPREAD_MS).then(() => runOfferTimeout(job)),
+      ]);
+      if ((await offerRow(offer.id)).status === 'PENDING') {
+        // The timeout ran before the end (NOT_DUE) and the accept came after it. The worker
+        // would run the requeued job after the end; do the same here.
+        outcomes.timeoutRanEarly++;
+        await sleep(OFFER_LIFE_MS + 5);
+        await runOfferTimeout(job);
+      }
+
+      const final = await offerRow(offer.id);
+      if (acceptRes.statusCode === 200) {
+        outcomes.acceptWon++;
+        expect(final.status).toBe('ACCEPTED');
+        expect((await orderRow(order.id)).riderId).toBe(rider.id);
+        expect(await loadOf(rider.id)).toBe(1);
+      } else {
+        outcomes.timeoutWon++;
+        expect(acceptRes.statusCode, acceptRes.body).toBe(409);
+        expect(acceptRes.json().error.code).toBe('OFFER_EXPIRED');
+        expect(final.status).toBe('EXPIRED');
+        expect((await orderRow(order.id)).riderId).toBeNull();
+        expect(await loadOf(rider.id)).toBe(0);
+      }
+    }
+    console.info('[race] accept vs offer timeout, 100 rounds:', outcomes);
+    // Both outcomes must really happen, or the test proves nothing.
+    expect(outcomes.acceptWon).toBeGreaterThan(0);
+    expect(outcomes.timeoutWon).toBeGreaterThan(0);
+    // Includes acceptedLate: every accepted offer was accepted before its end by the database clock.
+    await expectNoInvariantBreaks();
+  }, 60_000);
+});
+
 describe('accept racing a cancel', () => {
   // The cancel reads the order and runs its checks before its transaction starts, so with
   // equal head starts the accept nearly always wins. A wider random delay for the accept
   // makes both orders, and the close calls in between, happen.
   const ACCEPT_HEAD_START_MS = 15;
 
-  it('admin cancel, 50 rounds: the cancel always wins in the end, the accept 200 or 409, capacity never leaked', async () => {
+  it('admin cancel, 100 rounds: the cancel always wins in the end, the accept 200 or 409, capacity never leaked', async () => {
     const admin = await adminToken();
-    for (let round = 0; round < 50; round++) {
+    const outcomes = { acceptFirst: 0, cancelFirst: 0 };
+    for (let round = 0; round < 100; round++) {
       const { order, rider, offer } = await offered();
       const [acceptRes, cancelRes] = await Promise.all([
         sleep(Math.random() * ACCEPT_HEAD_START_MS).then(() => accept(rider, offer.id)),
         sleep(Math.random() * 4).then(() => setStatus(admin, order.id, 'CANCELLED')),
       ]);
 
+      // A deadlock would surface here as a 500 (Postgres error 40P01).
       expect(cancelRes.statusCode, cancelRes.body).toBe(200);
-      expect([200, 409]).toContain(acceptRes.statusCode);
-      if (acceptRes.statusCode === 409) expect(acceptRes.json().error.code).toBe('OFFER_CANCELLED');
+      expect([200, 409], acceptRes.body).toContain(acceptRes.statusCode);
+      if (acceptRes.statusCode === 200) outcomes.acceptFirst++;
+      else {
+        outcomes.cancelFirst++;
+        expect(acceptRes.json().error.code).toBe('OFFER_CANCELLED');
+      }
       expect((await orderRow(order.id)).status).toBe('CANCELLED');
       // Whoever went first, the cancel gave back what the accept took.
       expect(await openOrdersOf(rider.id)).toBe(0);
       expect(await loadOf(rider.id)).toBe(0);
     }
-    expect(await invariantBreaks()).toEqual({ doubleAccepted: 0, loadMismatch: 0 });
-  }, 30_000);
+    console.info('[race] accept vs admin cancel, 100 rounds:', outcomes);
+    expect(outcomes.acceptFirst).toBeGreaterThan(0);
+    expect(outcomes.cancelFirst).toBeGreaterThan(0);
+    await expectNoInvariantBreaks();
+  }, 60_000);
 
-  it('restaurant cancel, 50 rounds: exactly one of the two succeeds, and active_load equals the open orders', async () => {
+  it('restaurant cancel, 100 rounds: exactly one of the two succeeds, and active_load equals the open orders', async () => {
     const outcomes = { acceptWon: 0, cancelWon: 0 };
-    for (let round = 0; round < 50; round++) {
+    for (let round = 0; round < 100; round++) {
       const { order, rider, offer, restaurantToken } = await offered();
       const [acceptRes, cancelRes] = await Promise.all([
         sleep(Math.random() * ACCEPT_HEAD_START_MS).then(() => accept(rider, offer.id)),
@@ -391,9 +438,12 @@ describe('accept racing a cancel', () => {
         expect(await loadOf(rider.id)).toBe(0);
       }
     }
-    expect(outcomes.acceptWon + outcomes.cancelWon).toBe(50);
-    expect(await invariantBreaks()).toEqual({ doubleAccepted: 0, loadMismatch: 0 });
-  }, 30_000);
+    console.info('[race] accept vs restaurant cancel, 100 rounds:', outcomes);
+    expect(outcomes.acceptWon + outcomes.cancelWon).toBe(100);
+    expect(outcomes.acceptWon).toBeGreaterThan(0);
+    expect(outcomes.cancelWon).toBeGreaterThan(0);
+    await expectNoInvariantBreaks();
+  }, 60_000);
 });
 
 describe('giving capacity back exactly once', () => {
@@ -425,7 +475,7 @@ describe('giving capacity back exactly once', () => {
     expect(await loadOf(rider.id)).toBe(0);
     // rider_id stays on the cancelled order as history.
     expect((await orderRow(order.id)).riderId).toBe(rider.id);
-    expect(await invariantBreaks()).toEqual({ doubleAccepted: 0, loadMismatch: 0 });
+    await expectNoInvariantBreaks();
   });
 });
 
