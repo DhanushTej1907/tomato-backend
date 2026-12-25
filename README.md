@@ -27,7 +27,7 @@ npm run pay -- <order_id> <amount_rupees> --event-id evt_abc   # send the same e
 npm run pay -- <order_id> <amount_rupees> --url https://example.onrender.com   # another server
 ```
 
-It reads the secret from `.env`, so to pay on another server `.env` must hold that server's secret.
+<!-- It reads the secret from `.env`, so to pay on another server `.env` must hold that server's secret. -->
 
 ## Rider locations
 
