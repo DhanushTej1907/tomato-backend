@@ -303,6 +303,16 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 - **Redis:** Upstash over TLS (`rediss://`).
 - **Secrets:** `DATABASE_URL`, `REDIS_URL` and `PAYMENT_WEBHOOK_SECRET` exist only in Render's settings. Render generates `JWT_SECRET`.
 
+## Load simulator
+
+`npm run simulate` (`scripts/simulator/`) is an outside check of dispatch: it knows only the public API. Results are in README.md, "Load simulator".
+
+- **Double assignment:** `ledger.ts` records every accept that got 200. Two for one order fail the run, and at the end every order's `rider_id` must be the recorded rider. An order that cannot be read back fails the run too.
+- **Capacity without false alarms:** the server changes a rider's load at some moment between a request and its reply. An order is counted from the accept's reply until just before DELIVERED is sent, so the count is never above the true load, and going over capacity is always real.
+- **Late accepts:** `GET /api/riders/:id/offers` lists an offer only while `expires_at > now()` by the database clock. An unanswered offer that leaves the list has therefore expired by the server's own word, and an accept sent then must get 409. No client clock and no `OFFER_TTL_SECONDS` is involved.
+- **Older runs:** each run is a new city at a random place, out of the 8 km range of older orders and riders. Orders left without a rider are cancelled after the check.
+- **Known weakness it found:** `searchWaitingOrders` takes the oldest waiting orders wherever they are. When at least `limit` old orders have no rider in range, freed riders no longer trigger a search for newer orders, which then wait for their own retries.
+
 ## Trade-offs
 
 | Choice | Gain | Cost | At larger scale |

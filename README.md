@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, and live tracking with ETA (`GET /api/orders/:id/track`).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), and a load simulator with [measured results](#load-simulator).
 
 ## Orders
 
@@ -74,6 +74,65 @@ data: {"order_id":"5d6e7f80-...","eta":{"minutes":13,"stale":false}}
 
 `GET /api/orders/:id` also returns `rider` and `eta` in the same shape. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Live tracking and ETA".
 
+## Load simulator
+
+`npm run simulate` ([scripts/simulator.ts](scripts/simulator.ts)) behaves like a small city, using only the public HTTP API and the signed payment webhook. Customers place and pay for orders at a steady rate and restaurants mark them READY. Riders ping every 5 s, ask for offers every 2 s, ignore 10 % of them and deliver the rest. At the end it reads every order back and compares it with what each request was told. It exits with code 1 if two accepts for one order succeeded, a rider went over capacity, an order's final `rider_id` is not the rider who got the 200, a live stream missed something, or any unexpected error came back.
+
+With the local server running (`npm run dev`) in another window:
+
+```powershell
+npm run simulate                                  # 200 orders, 100 riders, 2 minutes
+npm run simulate -- --orders 300                  # 300 orders in 2 minutes
+npm run simulate -- --orders 300 --duration 5     # a burst
+npm run simulate -- --orders 300 --count-redis    # also count Redis commands (local Redis only)
+```
+
+Other flags: `--url`, `--riders`, `--customers`, `--limit` (stop after this many seconds; default duration + 120) and `--speed`. Ctrl+C stops the run but still checks and reports; a second Ctrl+C skips the check. A server that is not on this PC needs `--live`; without it, only an estimate of the Upstash commands is printed and nothing is sent. The run signs payments with `PAYMENT_WEBHOOK_SECRET`, so it must be the same as the server's.
+
+### Results
+
+Measured on 28 Dec 2026. **The simulator, the server, Postgres and Redis all ran on one laptop** (Intel i5-1135G7, 8 GB RAM, Windows 11, databases in Docker), so there was almost no network delay and everything shared one CPU. These are not the live site's numbers: the simulator has not been run against it.
+
+- Server: `npm run build`, then `node dist/server.js` with `OFFER_TTL_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `SEARCH_RADIUS_KM=3,5,8`, `DISPATCH_RETRY_SECONDS=5,10,20,30`, `TRACK_HEARTBEAT_SECONDS=15`, `LOG_LEVEL=warn`, and a database that was empty before run 1.
+- Simulator: `--orders 300 --riders 100 --customers 20 --duration 120 --speed 30`, rider capacity 2, three runs in a row. All three are shown.
+
+| | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Orders placed / delivered | 300 / 300 | 300 / 300 | 300 / 300 |
+| Delivered within the 2 minutes | 171 | 170 | 161 |
+| All delivered after | 206 s | 222 s | 232 s |
+| **Double assignments** | **0** | **0** | **0** |
+| **Capacity breaches** | **0** | **0** | **0** |
+| `rider_id` mismatches at the end | 0 of 300 | 0 of 300 | 0 of 300 |
+| READY to first offer seen, median / p95 / max | 1.1 / 2.0 / 2.0 s | 1.0 / 2.0 / 2.2 s | 1.1 / 2.0 / 3.1 s |
+| READY to assigned, median / p95 / max | 1.3 / 31.8 / 61.7 s | 1.1 / 31.0 / 61.7 s | 1.3 / 31.3 / 62.1 s |
+| Accepts after the offer had expired | 38, all refused | 27, all refused | 31, all refused |
+| 5xx, network or other unexpected errors | 0 | 0 | 0 |
+| Live streams with every event | 5 of 5 | 5 of 5 | 5 of 5 |
+
+A separate SQL check of the database afterwards agreed: 900 delivered orders, none accepted twice, every rider's `active_load` equal to their open orders, and no offer accepted after its end.
+
+How to read them:
+
+- **All 300 orders arrived in 2 minutes, but not all were delivered in 2 minutes.** The rest were on the road or waiting behind a rider's first order, and were delivered within the next 2 minutes.
+- **The times start when READY is sent and include the wait until a rider's next 2 s poll**, about 1 s on average, so the server's own share is smaller.
+- **The 31 s p95 comes from the ignored offers.** An offer nobody answers blocks its order for the full 30 s before the next rider is asked; two in a row give about 62 s.
+- **Riders move at 30 × 20 km/h.** One order is about 3 km, or 3.9 km by road. At real speed 100 riders could not deliver 300 orders in minutes: even with nobody ever idle, 2 minutes would need 17.5 × real speed. The flag changes only the pretend riders. The server's ETA still assumes 20 km/h, so this does not test ETA accuracy.
+- **What this does not prove.** The server offers an order to one rider at a time, so riders rarely fight for one order here. The [race tests](#local-setup) attack that directly with parallel accepts; this shows that the rules hold under a realistic load.
+- The API does not tell a rider where a restaurant is, so the pretend riders drive to a made-up pickup point in the same area.
+
+**Burst (stress test).** 300 orders in 5 s for 100 riders with room for 200, one run each except where noted:
+
+| | Clean database (2 runs) | With 30 old orders no rider can reach |
+|---|---|---|
+| Delivered; double assignments; breaches; errors | 300; 0; 0; 0 (both) | 300; 0; 0; 0 |
+| READY to first offer, median / p95 / max | 4.9 / 42.0 / 48.3 s and 3.4 / 37.3 / 45.4 s | 2.0 / 66.4 / 67.1 s |
+| Redis commands per order, without pings | 32 and 31 | 70 |
+
+**Known weakness found by this.** After a delivery the server searches again at once for the 5 *oldest* waiting orders. Old orders with no rider in range take all 5 places every time, so newer orders wait for their own retry (after 5, 10, 20 and 30 s, together 65 s) and Redis does about twice the work. No order is lost or assigned twice.
+
+**Redis use.** A fourth steady run with `--count-redis` sent 15,452 commands: 9,618 for location pings and about 19 per order for dispatch. That is 3.1 % of Upstash's free 500,000 a month, so about 32 such runs a month and nothing else. Counting also the commands that BullMQ's scripts run inside Redis, it is 51,143 (10.2 %, about 9 runs).
+
 ## Prerequisites
 
 - Node.js 24 (`node -v` should print `v24.x`)
@@ -143,6 +202,7 @@ Tokens last `JWT_EXPIRES_IN` (default 7 days).
 | `npm run db:migrate` | Apply any migration the database (`DATABASE_URL`) has not had yet. Safe to repeat |
 | `npm run db:seed` | Create or reset the test logins above. Safe to repeat |
 | `npm run pay -- <order_id> <amount>` | Mock payment provider: sign and send a payment webhook (see "Payments") |
+| `npm run simulate -- --orders 300` | Load test: a pretend city of customers, restaurants and moving riders (see "Load simulator") |
 | `npm run smoke -- <base_url>` | Short end-to-end check of a running server: health, docs, login, forged webhook, eval actors, an idempotent order (see "Deployment") |
 
 ## Deployment
@@ -196,3 +256,4 @@ Every error has the same shape, whatever went wrong:
 | Accepting and declining offers | Wrote `acceptOffer` (one transaction, three guarded UPDATEs in the order offers, orders, riders, then a read after the rollback to give the real 409 reason), the decline endpoint that searches again at once, `searchWaitingOrders` after a delivery, a freeing cancel or an accept that leaves room, the lock table with the no-deadlock argument in ARCHITECTURE.md, and 27 new tests (50 parallel accepts, accept vs admin and restaurant cancel 50 rounds each, parallel DELIVERED and cancels, Redis down); found that equal head starts let the accept win every race round and widened them so both outcomes are tested | Set the requirements before the plan: exact codes per refusal, 404 for an unknown offer, 409 for a repeated accept, `rider_id` from `RETURNING`, a limited search after delivery, Redis down never failing accept or decline. After reading the plan, added the search after an accept that leaves room (limit 2), asked for foreign-key locks and the webhook's `FOR UPDATE` in the deadlock argument, and corrected the race test to check `active_load` against open orders |
 | Race tests | Wrote races on the local Postgres and Redis: 50 parallel accepts, 50 riders racing for one order and one rider accepting 10 offers on a temporary database without the PENDING indexes (with and without the backstops), accept vs the offer timeout and vs cancel (100 rounds each, both outcomes counted), and 50 orders dispatched by 3 workers and by two real server processes; a shared SQL invariant helper. The two-process test found that orders could be stranded for 60 s or more when two instances share the queue; fixed in `searches.ts` (only a job this process replaced is superseded, with bounded memory) and corrected ARCHITECTURE.md. Proved each guard matters by removing it and watching a test fail | Asked for a temporary database for the dropped-index test, the two-process run (as during a Render deploy), counts for both outcomes, the guard-removal proof, one invariant helper and three full runs; required the search memory to stay bounded and 30 riders instead of 25 so the scenario cannot fail by chance |
 | Live tracking and ETA | Wrote `GET /api/orders/:id/track` (SSE): a hub in memory that routes order announcements (sent only after each commit) and rider pings to the right streams with no Postgres query, subscribe-before-snapshot with forward-only merging so no update is lost, a 15 s heartbeat that re-reads orders and positions only while streams are open, stale and unavailable locations, closing on DELIVERED/CANCELLED and on shutdown, dropping slow clients, `?token=` for this route only; the pure `estimateEtaMinutes`; `rider` and `eta` on `GET /api/orders/:id`; 30 min position retention with guards; 43 new tests, including real HTTP streams; broke subscribe-before-snapshot on purpose to see the gap test fail | Set 10 requirements before the plan (no lost update in the snapshot gap, no Postgres on pings, heartbeat re-read for two servers during a deploy, null rider and ETA before assignment, stale marking, no rider after delivery, auth before the stream, proxy headers, slow clients, shutdown, Redis down). Chose to keep positions 30 min and a stale-marked ETA; then asked for guards so silent riders cannot crowd `findNearby`, idle mode still starts after 75 s, an idle sweeper sends nothing, and a silent rider gets no offers. After reading the plan, added: listen for disconnect before loading, clean close on a failed snapshot, retry on a failed heartbeat, and keeping plugin headers through `hijack()` |
+| Load simulator | Wrote `npm run simulate` (`scripts/simulator/`) and 23 tests: pretend customers and riders on the public API, a ledger that checks double assignment and capacity from the replies and again from the final state, live-stream checks, a Redis counter and the `--live` guard. Ran it 300 orders at a time and checked the result with separate SQL. Tested a suspected weakness on purpose and confirmed it: old unreachable orders delay new ones in a burst. Reported it, changed nothing in dispatch | Set 11 requirements before the plan (public API only, honest and repeatable numbers, no false capacity alarms, separate expected 409s, a report even after Ctrl+C, no loosened checks). After reading the plan, replaced the fixed 30.5 s late accept with the offer's real expiry without trusting the PC's clock, and asked for explicit server settings and the one-laptop note in the results |
