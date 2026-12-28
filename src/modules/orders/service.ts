@@ -290,10 +290,10 @@ export async function changeOrderStatus(
   announceOrder(updated);
   if (to === 'READY') await onOrderReady(updated.id);
   if (to === 'CANCELLED') onOrderCancelled(updated.id);
-  // A rider got a unit of capacity back: search at once for orders waiting for one. Only
+  // A rider got a unit of capacity back: search at once for orders waiting near them. Only
   // the request that made the change gets here (a repeat or a race loser returned above),
   // so this runs once per freed unit, like the active_load - 1.
-  if (to === 'DELIVERED' || (cancelWhileReady && updated.riderId)) await onCapacityFreed();
+  if (updated.riderId && (to === 'DELIVERED' || cancelWhileReady)) await onCapacityFreed(updated.riderId);
 
   return { order: updated, changed: true };
 }

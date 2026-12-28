@@ -7,6 +7,7 @@ import { db } from '../../db/client.js';
 import { getPgError, PG_UNIQUE_VIOLATION } from '../../db/errors.js';
 import { lockOrder } from '../../db/locks.js';
 import { offers, orders, restaurants, riders } from '../../db/schema.js';
+import { EARTH_RADIUS_KM, type Point } from '../../lib/geo.js';
 import type { NearbyRider } from '../riders/location.js';
 
 export interface DispatchOrder {
@@ -193,23 +194,46 @@ export async function expireOverdueOffers(): Promise<string[]> {
   return [...new Set(rows.map((row) => row.orderId))];
 }
 
+/** The haversine distance of src/lib/geo.ts in SQL: from the order's restaurant to a point, in km. */
+function restaurantKmFrom(point: Point) {
+  // The casts tell Postgres that the parameters are numbers.
+  const lat = sql`${point.lat}::float8`;
+  const lng = sql`${point.lng}::float8`;
+  return sql`2 * ${EARTH_RADIUS_KM}::float8 * asin(sqrt(least(1,
+    power(sind((${restaurants.lat} - ${lat}) / 2), 2)
+    + cosd(${lat}) * cosd(${restaurants.lat}) * power(sind((${restaurants.lng} - ${lng}) / 2), 2))))`;
+}
+
+export interface WaitingFilter {
+  limit?: number;
+  /** Only orders whose restaurant is at most radiusKm from this point. Left out: orders anywhere. */
+  near?: Point & { radiusKm: number };
+}
+
 /**
- * READY orders with no rider and no PENDING offer: the ones that need a search. Each comes
- * with the round to search in: one past the highest round it has ever been offered in, so
- * riders asked in earlier rounds (even before a restart) can be asked again.
+ * READY orders with no rider and no PENDING offer: the ones that need a search, oldest first.
+ * Each comes with the round to search in: one past the highest round it has ever been offered
+ * in, so riders asked in earlier rounds (even before a restart) can be asked again.
+ *
+ * The distance is checked before the limit, so far orders never use up places.
  */
-export async function ordersNeedingSearch(limit = 1_000): Promise<{ orderId: string; nextRound: number }[]> {
+export async function ordersNeedingSearch({ limit = 1_000, near }: WaitingFilter = {}): Promise<
+  { orderId: string; nextRound: number }[]
+> {
   const rows = await db
     .select({
       orderId: orders.id,
       nextRound: sql<number>`COALESCE((SELECT max(offers.round) FROM offers WHERE offers.order_id = ${orders.id}), 0) + 1`,
     })
     .from(orders)
+    .innerJoin(restaurants, eq(restaurants.id, orders.restaurantId))
     .where(
       and(
         eq(orders.status, 'READY'),
         isNull(orders.riderId),
         sql`NOT EXISTS (SELECT 1 FROM offers WHERE offers.order_id = ${orders.id} AND offers.status = 'PENDING')`,
+        // and() skips undefined, so without `near` there is no distance condition.
+        near ? sql`${restaurantKmFrom(near)} <= ${near.radiusKm}::float8` : undefined,
       ),
     )
     .orderBy(orders.readyAt)

@@ -103,10 +103,10 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<Acc
   // After the commit, memory only: the order needs no more searching.
   forgetSearch(order.id);
   // While this rider held a PENDING offer, every search skipped them. If they still have
-  // room, look again now for waiting orders instead of leaving those until their next
+  // room, look again now for waiting orders near them instead of leaving those until their next
   // retry (up to 30 s). Not awaited: the accept has already succeeded and answers at once.
   if (riderHasRoom) {
-    void searchWaitingOrders(ACCEPT_SEARCH_LIMIT).catch((error: Error) =>
+    void searchWaitingOrders(riderId, ACCEPT_SEARCH_LIMIT).catch((error: Error) =>
       logProblem({ reason: error.message }, 'dispatch: search after accept failed'),
     );
   }

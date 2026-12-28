@@ -6,7 +6,7 @@ export interface Point {
   lng: number;
 }
 
-const EARTH_RADIUS_KM = 6371;
+export const EARTH_RADIUS_KM = 6371;
 // One degree of latitude is about 111.32 km everywhere on Earth.
 const KM_PER_DEGREE_LAT = 111.32;
 
