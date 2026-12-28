@@ -121,17 +121,32 @@ How to read them:
 - **What this does not prove.** The server offers an order to one rider at a time, so riders rarely fight for one order here. The [race tests](#local-setup) attack that directly with parallel accepts; this shows that the rules hold under a realistic load.
 - The API does not tell a rider where a restaurant is, so the pretend riders drive to a made-up pickup point in the same area.
 
-**Burst (stress test).** 300 orders in 5 s for 100 riders with room for 200, one run each except where noted:
+**Burst (stress test).** 300 orders in 5 s for 100 riders who can carry 200 at a time, so about 100 orders must wait for a delivery (`--orders 300 --duration 5 --limit 300 --count-redis`, same server settings). On a database with no old orders, two runs gave a READY to first offer p95 of 42.0 s and 37.3 s.
 
-| | Clean database (2 runs) | With 30 old orders no rider can reach |
-|---|---|---|
-| Delivered; double assignments; breaches; errors | 300; 0; 0; 0 (both) | 300; 0; 0; 0 |
-| READY to first offer, median / p95 / max | 4.9 / 42.0 / 48.3 s and 3.4 / 37.3 / 45.4 s | 2.0 / 66.4 / 67.1 s |
-| Redis commands per order, without pings | 32 and 31 | 70 |
+### A weakness it found, and the fix
 
-**Known weakness found by this.** After a delivery the server searches again at once for the 5 *oldest* waiting orders. Old orders with no rider in range take all 5 places every time, so newer orders wait for their own retry (after 5, 10, 20 and 30 s, together 65 s) and Redis does about twice the work. No order is lost or assigned twice.
+After a delivery the server searches again at once for up to 5 waiting orders. It used to take the 5 *oldest* anywhere. Old orders with no rider in range took all 5 places every time, so newer orders waited for their own retries (5 + 10 + 20 + 30 = 65 s). Now it takes the oldest orders whose restaurant is within the largest `SEARCH_RADIUS_KM` of the rider who has room again ([hooks.ts](src/modules/dispatch/hooks.ts)).
 
-**Redis use.** A fourth steady run with `--count-redis` sent 15,452 commands: 9,618 for location pings and about 19 per order for dispatch. That is 3.1 % of Upstash's free 500,000 a month, so about 32 such runs a month and nothing else. Counting also the commands that BullMQ's scripts run inside Redis, it is 51,143 (10.2 %, about 9 runs).
+The same burst with 30 old READY orders that no rider can reach, three runs before and three after. Each run started with an empty database, on the same laptop with the same settings:
+
+| | Before 1 | Before 2 | Before 3 | After 1 | After 2 | After 3 |
+|---|---|---|---|---|---|---|
+| READY to first offer, median | 2.0 s | 2.0 s | 2.0 s | 2.0 s | 2.0 s | 2.0 s |
+| READY to first offer, **p95** | **66.1 s** | **65.9 s** | **66.3 s** | **41.9 s** | **35.6 s** | **47.1 s** |
+| READY to first offer, max | 67.2 s | 67.1 s | 67.1 s | 48.1 s | 44.6 s | 52.9 s |
+| READY to assigned, p95 | 66.8 s | 66.4 s | 66.4 s | 48.1 s | 43.6 s | 51.4 s |
+| READY to assigned, max | 97.2 s | 127.6 s | 97.3 s | 77.5 s | 89.9 s | 92.1 s |
+| All 300 delivered after | 180.5 s | 172.5 s | 171.2 s | 149.9 s | 144.0 s | 151.6 s |
+| Redis commands per order, without pings | 71 | 70 | 69 | 47 | 47 | 48 |
+| Double assignments, breaches, errors | 0 | 0 | 0 | 0 | 0 | 0 |
+
+- The slowest orders now wait about as long as with no old orders at all. What remains is real waiting: there are more orders than places on the riders.
+- The median did not change: half the orders get a rider at once, with or without the fix.
+- "READY to assigned" also depends on how many offers the riders happen to ignore, which is random in each run.
+- Old orders still cost something: they keep their own retry every 30 s, and while any exist, each delivery or accept reads the rider's position (2 Redis commands).
+- A steady run (300 orders in 2 minutes) after the fix, with the 30 old orders still there: median 1.1 s and p95 2.0 s to the first offer, the same as the runs above, with no errors.
+
+**Redis use.** A steady run with `--count-redis` before this fix, with no old orders, sent 15,452 commands: 9,618 for location pings and about 19 per order for dispatch. That is 3.1 % of Upstash's free 500,000 a month, so about 32 such runs a month and nothing else. Counting also the commands that BullMQ's scripts run inside Redis, it is 51,143 (10.2 %, about 9 runs).
 
 ## Prerequisites
 
@@ -257,3 +272,4 @@ Every error has the same shape, whatever went wrong:
 | Race tests | Wrote races on the local Postgres and Redis: 50 parallel accepts, 50 riders racing for one order and one rider accepting 10 offers on a temporary database without the PENDING indexes (with and without the backstops), accept vs the offer timeout and vs cancel (100 rounds each, both outcomes counted), and 50 orders dispatched by 3 workers and by two real server processes; a shared SQL invariant helper. The two-process test found that orders could be stranded for 60 s or more when two instances share the queue; fixed in `searches.ts` (only a job this process replaced is superseded, with bounded memory) and corrected ARCHITECTURE.md. Proved each guard matters by removing it and watching a test fail | Asked for a temporary database for the dropped-index test, the two-process run (as during a Render deploy), counts for both outcomes, the guard-removal proof, one invariant helper and three full runs; required the search memory to stay bounded and 30 riders instead of 25 so the scenario cannot fail by chance |
 | Live tracking and ETA | Wrote `GET /api/orders/:id/track` (SSE): a hub in memory that routes order announcements (sent only after each commit) and rider pings to the right streams with no Postgres query, subscribe-before-snapshot with forward-only merging so no update is lost, a 15 s heartbeat that re-reads orders and positions only while streams are open, stale and unavailable locations, closing on DELIVERED/CANCELLED and on shutdown, dropping slow clients, `?token=` for this route only; the pure `estimateEtaMinutes`; `rider` and `eta` on `GET /api/orders/:id`; 30 min position retention with guards; 43 new tests, including real HTTP streams; broke subscribe-before-snapshot on purpose to see the gap test fail | Set 10 requirements before the plan (no lost update in the snapshot gap, no Postgres on pings, heartbeat re-read for two servers during a deploy, null rider and ETA before assignment, stale marking, no rider after delivery, auth before the stream, proxy headers, slow clients, shutdown, Redis down). Chose to keep positions 30 min and a stale-marked ETA; then asked for guards so silent riders cannot crowd `findNearby`, idle mode still starts after 75 s, an idle sweeper sends nothing, and a silent rider gets no offers. After reading the plan, added: listen for disconnect before loading, clean close on a failed snapshot, retry on a failed heartbeat, and keeping plugin headers through `hijack()` |
 | Load simulator | Wrote `npm run simulate` (`scripts/simulator/`) and 23 tests: pretend customers and riders on the public API, a ledger that checks double assignment and capacity from the replies and again from the final state, live-stream checks, a Redis counter and the `--live` guard. Ran it 300 orders at a time and checked the result with separate SQL. Tested a suspected weakness on purpose and confirmed it: old unreachable orders delay new ones in a burst. Reported it, changed nothing in dispatch | Set 11 requirements before the plan (public API only, honest and repeatable numbers, no false capacity alarms, separate expected 409s, a report even after Ctrl+C, no loosened checks). After reading the plan, replaced the fixed 30.5 s late accept with the offer's real expiry without trusting the PC's clock, and asked for explicit server settings and the one-laptop note in the results |
+| Freed riders wake orders near them | Wrote the failing tests first (5 far old orders and 1 near new one: all 5 searches went to the far ones), then the fix: `searchWaitingOrders` takes the rider, reads their position and filters by distance in Postgres before the limit, for deliveries, cancels and accepts; 10 new tests, including a missing position and Redis down. The typecheck caught a wrong log call in the first version. Measured 3 bursts before and 3 after | Approved the fix after seeing the simulator's numbers; required a failing test first, the radius from the existing setting, the same change in every caller, no change to the accept transaction, tables or offer rules, and all six results shown |
