@@ -1,11 +1,13 @@
 // Turns a result into text, and decides whether the run passed.
 import { percentile } from './ledger.js';
+import type { Reset } from './api.js';
 import type { SimulationResult } from './run.js';
 
 /** Every reason this run must not be called good. Empty means it passed. */
 export function findFailures(result: SimulationResult): string[] {
   const { ledger, finalCheck } = result;
   const failures: string[] = [];
+  for (const [reason, count] of result.stuck) failures.push(`${count} orders could not be delivered: ${reason}`);
   const add = (count: number, what: string) => {
     if (count > 0) failures.push(`${count} ${what}`);
   };
@@ -30,7 +32,7 @@ export function formatReport(result: SimulationResult): string[] {
   const { options, ledger, finalCheck, replies } = result;
   const lines: string[] = [];
   const title = (text: string) => lines.push('', text);
-  const row = (label: string, value: string | number) => lines.push(`  ${label.padEnd(34)}${value}`);
+  const row = (label: string, value: string | number) => lines.push(`  ${label.padEnd(33)} ${value}`);
   const list = (items: string[]) => {
     for (const item of items.slice(0, 10)) lines.push(`      ${item}`);
     if (items.length > 10) lines.push(`      ... and ${items.length - 10} more`);
@@ -40,7 +42,7 @@ export function formatReport(result: SimulationResult): string[] {
   const windowEndMs = result.startMs + options.durationS * 1_000;
   const inWindow = orders.filter((order) => order.deliveredAtMs !== null && order.deliveredAtMs <= windowEndMs).length;
   const open = orders.filter((order) => order.deliveredAtMs === null);
-  const waiting = open.filter((order) => order.acceptedBy.length === 0).length;
+  const waiting = open.filter((order) => order.readySentAtMs !== null && order.acceptedBy.length === 0).length;
 
   const partial = result.endedBecause === 'interrupted' ? '  *** PARTIAL: the run was interrupted ***' : '';
   lines.push('', `===== Simulation report =====${partial}`);
@@ -52,8 +54,17 @@ export function formatReport(result: SimulationResult): string[] {
   title('Orders');
   row('placed', `${orders.length} of ${options.orders}`);
   row('delivered', `${orders.length - open.length} (${inWindow} of them within the ${options.durationS} s)`);
-  row('assigned, not delivered yet', open.length - waiting);
+  row('never paid or never sent READY', open.filter((order) => order.readySentAtMs === null).length);
+  row('assigned, not delivered yet', open.filter((order) => order.acceptedBy.length > 0).length);
   row('still waiting for a rider', waiting);
+  if (result.stuck.size > 0) {
+    title('Orders that could not be delivered, and the request that failed');
+    for (const [reason, count] of result.stuck) row(reason, count);
+    if ([...result.stuck.keys()].some((reason) => reason.includes('INVALID_SIGNATURE'))) {
+      lines.push('  The server refused our payment signature. PAYMENT_WEBHOOK_SECRET here is probably not the');
+      lines.push("  server's, or this PC's clock is more than 300 s wrong.");
+    }
+  }
 
   title(`Speed (from sending READY; includes the wait until a rider asks for offers: every ${options.pollEveryMs / 1_000} s)`);
   const times = (pick: (order: (typeof orders)[number]) => number | null) =>
@@ -95,6 +106,10 @@ export function formatReport(result: SimulationResult): string[] {
   title('Real errors (5xx, network, any other 4xx)');
   show('error');
 
+  title('Always shown, also when 0');
+  row('429 rate limited', sum(replies.filter((reply) => reply.status === 429).map((reply) => reply.count)));
+  lines.push(...formatResets(result));
+
   title('Live tracking streams');
   if (result.streams.length === 0) lines.push('  none checked');
   for (const stream of result.streams) lines.push(`  ${stream.ok ? 'OK  ' : 'FAIL'} ${stream.orderId.slice(0, 8)}  ${stream.detail}`);
@@ -106,16 +121,33 @@ export function formatReport(result: SimulationResult): string[] {
   row('leftover orders cancelled after', result.cancelledAfterwards);
 
   const failures = findFailures(result);
+  // Failed runs already list resets under the errors and above; a good one must name them too.
+  const resetNote = result.resets.length > 0 ? `, with ${result.resets.length} connection resets (each answered on one retry)` : '';
   lines.push('');
   if (failures.length > 0) {
     lines.push('RESULT: FAILED');
     for (const failure of failures) lines.push(`  - ${failure}`);
   } else if (result.endedBecause === 'interrupted') {
-    lines.push('RESULT: no problem found, but the run was interrupted, so this is only a PARTIAL result');
+    lines.push(`RESULT: no problem found, but the run was interrupted, so this is only a PARTIAL result${resetNote}`);
   } else {
     const undelivered = options.orders - (orders.length - open.length);
-    lines.push(`RESULT: PASSED${undelivered > 0 ? `, but ${undelivered} of ${options.orders} orders were not delivered in time` : ''}`);
+    lines.push(`RESULT: PASSED${undelivered > 0 ? `, but ${undelivered} of ${options.orders} orders were not delivered in time` : ''}${resetNote}`);
   }
+  return lines;
+}
+
+/** Every ECONNRESET of the run: how many, on which requests, and when. */
+function formatResets({ resets, startMs }: SimulationResult): string[] {
+  const lines = [`  ${'connection resets (ECONNRESET)'.padEnd(34)}${resets.length}`];
+  if (resets.length === 0) return lines;
+  for (const endpoint of new Set(resets.map((reset) => reset.endpoint))) {
+    const own = resets.filter((reset) => reset.endpoint === endpoint);
+    const count = (retry: Reset['retry']) => own.filter((reset) => reset.retry === retry).length;
+    lines.push(`      ${endpoint}: ${own.length} (answered on the retry: ${count('answered')}, retry failed: ${count('failed')}, no retry allowed or left: ${count('none')})`);
+  }
+  // All at one moment points to a network drop; spread out points to reused connections.
+  const seconds = resets.map((reset) => ((reset.atMs - startMs) / 1_000).toFixed(1));
+  lines.push(`      at second: ${seconds.slice(0, 20).join(', ')}${seconds.length > 20 ? ', ...' : ''}`);
   return lines;
 }
 

@@ -7,8 +7,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 
 const TIMEOUT_MS = 15_000;
-const TRIES = 3;
-const RETRY_AFTER_MS = 1_000;
 
 export interface Reply {
   /** The HTTP status, or 0 if no reply arrived (connection refused, timeout...). */
@@ -33,8 +31,17 @@ export interface ReplyCount {
   endpoint: string;
   status: number;
   code: string | null;
-  kind: 'ok' | 'expected' | 'error';
+  /** 'recovered': the connection was reset, but the one retry got an answer. */
+  kind: 'ok' | 'expected' | 'recovered' | 'error';
   count: number;
+}
+
+/** One connection reset (ECONNRESET). Every one is kept, so the report can never hide any. */
+export interface Reset {
+  endpoint: string;
+  atMs: number;
+  /** 'none': this request may not be repeated, or was already the retry. */
+  retry: 'none' | 'answered' | 'failed';
 }
 
 export interface Api {
@@ -42,12 +49,14 @@ export interface Api {
   /** `endpoint` is the name used in the report, such as "accept". */
   call(endpoint: string, method: string, path: string, options?: CallOptions): Promise<Reply>;
   /**
-   * The same, but tries again after a network error or a 5xx. Only for requests that are safe
-   * to repeat: the server treats a repeated create (same key), payment (same event id) or
-   * status change as already done. Every failed try is still counted as an error.
+   * The same, but after a connection reset it tries once more. Only for requests that are safe
+   * to repeat: a ping (it overwrites the position with the same one), the offer check and the
+   * final read (they change nothing). Never for a create, accept, payment or status change:
+   * there a reset is reported as an error.
    */
-  callWithRetry(endpoint: string, method: string, path: string, options?: CallOptions): Promise<Reply>;
+  callRetryingReset(endpoint: string, method: string, path: string, options?: CallOptions): Promise<Reply>;
   counts(): ReplyCount[];
+  resets(): Reset[];
 }
 
 export const succeeded = (reply: Reply) => reply.status >= 200 && reply.status < 300;
@@ -65,10 +74,12 @@ export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export function createApi(baseUrl: string): Api {
   const counts = new Map<string, ReplyCount>();
+  const resets: Reset[] = [];
 
-  function record(endpoint: string, reply: Reply, expected409: string[]): void {
+  function record(endpoint: string, reply: Reply, expected409: string[] = [], recovered = false): void {
     let kind: ReplyCount['kind'] = 'error';
-    if (succeeded(reply)) kind = 'ok';
+    if (recovered) kind = 'recovered';
+    else if (succeeded(reply)) kind = 'ok';
     else if (reply.status === 409 && reply.code !== null && expected409.includes(reply.code)) kind = 'expected';
     const key = `${endpoint} ${reply.status} ${reply.code} ${kind}`;
     const entry = counts.get(key) ?? { endpoint, status: reply.status, code: reply.code, kind, count: 0 };
@@ -104,23 +115,33 @@ export function createApi(baseUrl: string): Api {
     }
   }
 
+  const wasReset = (reply: Reply) => reply.status === 0 && reply.code === 'ECONNRESET';
+
   async function call(endpoint: string, method: string, path: string, options: CallOptions = {}): Promise<Reply> {
     const reply = await send(method, path, options);
-    record(endpoint, reply, options.expected409 ?? []);
+    if (wasReset(reply)) resets.push({ endpoint, atMs: Date.now(), retry: 'none' });
+    record(endpoint, reply, options.expected409);
     return reply;
   }
 
   return {
     baseUrl,
     call,
-    async callWithRetry(endpoint, method, path, options) {
-      let reply = await call(endpoint, method, path, options);
-      for (let tries = 1; tries < TRIES && outcomeUnknown(reply); tries++) {
-        await sleep(RETRY_AFTER_MS);
-        reply = await call(endpoint, method, path, options);
+    async callRetryingReset(endpoint, method, path, options = {}) {
+      const first = await send(method, path, options);
+      if (!wasReset(first)) {
+        record(endpoint, first, options.expected409);
+        return first;
       }
-      return reply;
+      // Written down before the retry, so it is in the report even if the run is cut off now.
+      const reset: Reset = { endpoint, atMs: Date.now(), retry: 'failed' };
+      resets.push(reset);
+      const second = await call(endpoint, method, path, options);
+      if (second.status !== 0) reset.retry = 'answered';
+      record(endpoint, first, [], reset.retry === 'answered');
+      return second;
     },
+    resets: () => resets,
     counts: () => [...counts.values()].sort((a, b) => b.count - a.count),
   };
 }

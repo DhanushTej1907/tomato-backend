@@ -3,7 +3,7 @@
 // delivers the rider's orders one after another.
 import { AVERAGE_SPEED_KMH, ROAD_FACTOR } from '../../src/lib/eta.js';
 import { haversineKm, type Point } from '../../src/lib/geo.js';
-import { outcomeUnknown, sleep, succeeded, type Api } from './api.js';
+import { outcomeUnknown, sleep, succeeded, type Api, type Reply } from './api.js';
 import type { Ledger } from './ledger.js';
 import { positionKey, type WatchedOrder } from './tracking.js';
 
@@ -48,6 +48,8 @@ export interface RiderWorld {
   ignoreRate: number;
   trips: Map<string, Trip>;
   watched: Map<string, WatchedOrder>;
+  /** Call when an order can no longer be delivered, with the step and the reply that ended it. */
+  giveUp(orderId: string, step: string, reply: Reply): void;
   /** Offers for orders that are not from this run. */
   offersFromOlderRuns: number;
   offersIgnored: number;
@@ -79,7 +81,7 @@ export async function pingLoop(world: RiderWorld, rider: Rider, firstPingAfterMs
     await sleep(nextMs - Date.now(), world.stop);
     if (world.stop.aborted) return;
     const point = positionAt(rider.leg, Date.now());
-    const reply = await world.api.call('location', 'POST', `/api/riders/${rider.id}/location`, {
+    const reply = await world.api.callRetryingReset('location', 'POST', `/api/riders/${rider.id}/location`, {
       token: rider.token,
       body: point,
     });
@@ -98,7 +100,7 @@ export async function pingLoop(world: RiderWorld, rider: Rider, firstPingAfterMs
 export async function offerLoop(world: RiderWorld, rider: Rider, firstPollAfterMs: number): Promise<void> {
   await sleep(firstPollAfterMs, world.stop);
   while (!world.stop.aborted) {
-    const reply = await world.api.call('offers', 'GET', `/api/riders/${rider.id}/offers`, { token: rider.token });
+    const reply = await world.api.callRetryingReset('offers', 'GET', `/api/riders/${rider.id}/offers`, { token: rider.token });
     // A failed poll says nothing about any offer, so only a real answer is acted on.
     if (succeeded(reply)) await handleOffers(world, rider, reply.body.offers);
     await sleep(world.pollEveryMs, world.stop);
@@ -184,19 +186,21 @@ async function deliver(world: RiderWorld, rider: Rider, orderId: string): Promis
   const { api, ledger, stop } = world;
   const trip = world.trips.get(orderId)!;
   const setStatus = (status: string) =>
-    api.callWithRetry(status, 'POST', `/api/orders/${orderId}/status`, { token: rider.token, body: { status } });
+    api.call(status, 'POST', `/api/orders/${orderId}/status`, { token: rider.token, body: { status } });
 
   await travel(world, rider, trip.pickup);
   if (stop.aborted) return;
-  if (!succeeded(await setStatus('PICKED_UP'))) return;
+  const pickedUp = await setStatus('PICKED_UP');
+  if (!succeeded(pickedUp)) return world.giveUp(orderId, 'PICKED_UP', pickedUp);
 
   await travel(world, rider, trip.drop);
   if (stop.aborted) return;
   // Before the request, not after: see "Capacity without false alarms" in ledger.ts.
   ledger.deliverySent(orderId, rider.id);
   const reply = await setStatus('DELIVERED');
-  if (succeeded(reply)) ledger.delivered(orderId, Date.now());
-  else if (!outcomeUnknown(reply)) ledger.deliveryRefused(orderId, rider.id);
+  if (succeeded(reply)) return ledger.delivered(orderId, Date.now());
+  if (!outcomeUnknown(reply)) ledger.deliveryRefused(orderId, rider.id);
+  world.giveUp(orderId, 'DELIVERED', reply);
 }
 
 /** Moves the rider: pingLoop reads the position from the leg while this waits. */

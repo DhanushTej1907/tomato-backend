@@ -1,7 +1,10 @@
 // Tests for the load simulator (scripts/simulator/). First its judgement: it must notice a
 // double assignment and an overloaded rider, and must not raise a false alarm. Then one small
 // real run against a real local server, so the simulator keeps matching the API.
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createApi } from '../scripts/simulator/api.js';
 import { Ledger, percentile, type FinalOrder } from '../scripts/simulator/ledger.js';
 import { findFailures, formatReport } from '../scripts/simulator/report.js';
 import { positionAt, travelMs } from '../scripts/simulator/riders.js';
@@ -179,6 +182,58 @@ describe('checkStream', () => {
   });
 });
 
+describe('connection resets', () => {
+  let server: Server | undefined;
+  afterEach(() => {
+    server?.closeAllConnections();
+    server?.close();
+  });
+
+  /** A server that resets the first `resets` requests, then answers 200. */
+  async function resettingServer(resets: number) {
+    let requests = 0;
+    server = createServer((request, response) => {
+      requests++;
+      if (requests <= resets) request.socket.resetAndDestroy();
+      else response.end('{}');
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    return { api: createApi(`http://127.0.0.1:${(server.address() as AddressInfo).port}`), requests: () => requests };
+  }
+
+  it('retries once and still counts the reset', async () => {
+    const { api, requests } = await resettingServer(1);
+    expect((await api.callRetryingReset('location', 'POST', '/', { body: {} })).status).toBe(200);
+    expect(requests()).toBe(2);
+    expect(api.resets()).toMatchObject([{ endpoint: 'location', retry: 'answered' }]);
+    expect(api.counts().map(({ kind, code, count }) => [kind, code, count])).toEqual(
+      expect.arrayContaining([['recovered', 'ECONNRESET', 1], ['ok', null, 1]]),
+    );
+  });
+
+  it('gives up after one retry and reports both resets as errors', async () => {
+    const { api, requests } = await resettingServer(5);
+    expect(await api.callRetryingReset('offers', 'GET', '/')).toMatchObject({ status: 0, code: 'ECONNRESET' });
+    expect(requests()).toBe(2);
+    expect(api.resets().map((reset) => reset.retry)).toEqual(['failed', 'none']);
+    expect(api.counts()).toMatchObject([{ kind: 'error', code: 'ECONNRESET', count: 2 }]);
+  });
+
+  it('does not repeat a normal call', async () => {
+    const { api, requests } = await resettingServer(1);
+    expect((await api.call('accept', 'POST', '/')).status).toBe(0);
+    expect(requests()).toBe(1);
+    expect(api.resets()).toMatchObject([{ endpoint: 'accept', retry: 'none' }]);
+  });
+
+  it('only pings, offer checks and final reads use the retry', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const code = (await Promise.all(['run', 'riders'].map((file) => readFile(`scripts/simulator/${file}.ts`, 'utf8')))).join('\n');
+    expect([...code.matchAll(/callRetryingReset\('([^']+)'/g)].map((match) => match[1]).sort()).toEqual(['location', 'offers', 'read order']);
+    expect(code.match(/callRetryingReset/g)).toHaveLength(3);
+  });
+});
+
 describe('a small real run', () => {
   beforeEach(async () => {
     await resetDb();
@@ -201,7 +256,8 @@ describe('a small real run', () => {
   const never = new AbortController().signal;
 
   async function withServer<T>(use: (baseUrl: string) => Promise<T>): Promise<T> {
-    const app = await buildApp({ evalEnabled: true });
+    // These riders ping 10 times faster than real ones, so they need higher limits.
+    const app = await buildApp({ evalEnabled: true, rateLimits: { location: 10_000, user: 10_000 } });
     const dispatch = startDispatch(app.log);
     try {
       return await use(await app.listen({ host: '127.0.0.1', port: 0 }));
@@ -228,6 +284,21 @@ describe('a small real run', () => {
     const printed = `${lines.join('\n')}\n${report}`;
     expect(printed).not.toContain('whsec_');
     expect(printed).not.toContain('eyJ');
+  });
+
+  it('names the failed payments when nothing could be delivered', { timeout: 40_000 }, async () => {
+    const result = await withServer((baseUrl) =>
+      runSimulation({ ...options, webhookSecret: 'whsec_wrong_fake', baseUrl }, { stop: never, hurry: never }),
+    );
+
+    expect(result.endedBecause).toBe('no order left that could be delivered');
+    expect([...result.stuck]).toEqual([['payment webhook: 400 INVALID_SIGNATURE', 12]]);
+    const report = formatReport(result).join('\n');
+    expect(report).not.toContain('all orders delivered');
+    expect(report).toContain('12 orders could not be delivered: payment webhook: 400 INVALID_SIGNATURE');
+    expect(report).toContain('PAYMENT_WEBHOOK_SECRET here is probably not');
+    expect(report).toContain('INVALID_SIGNATURE 12');
+    expect(report).toContain('RESULT: FAILED');
   });
 
   it('still verifies and reports when it is stopped early, and cancels unassigned orders', { timeout: 40_000 }, async () => {

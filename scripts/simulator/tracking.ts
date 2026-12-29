@@ -35,8 +35,9 @@ export async function watchOrder(baseUrl: string, orderId: string, token: string
     ]);
     if (client?.response.status === 200) watched.client = client;
     else watched.problem = client ? `could not open: status ${client.response.status}` : 'could not open: timeout';
-  } catch {
-    watched.problem = 'could not open: network error';
+  } catch (error) {
+    const { cause } = error as Error & { cause?: { code?: string } };
+    watched.problem = `could not open: ${cause?.code ?? 'network error'}`;
   }
   return watched;
 }

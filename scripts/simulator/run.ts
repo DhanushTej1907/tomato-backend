@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { setMaxListeners } from 'node:events';
 import { haversineKm, randomPointNear, type Point } from '../../src/lib/geo.js';
 import { signPayload } from '../../src/modules/payments/signature.js';
-import { createApi, sleep, succeeded, type Api, type ReplyCount } from './api.js';
+import { createApi, sleep, succeeded, type Api, type Reply, type ReplyCount, type Reset } from './api.js';
 import { Ledger, type FinalCheck, type FinalOrder } from './ledger.js';
 import { offerLoop, pingLoop, type Rider, type RiderWorld } from './riders.js';
 import { finishStreams, watchOrder, type StreamResult, type WatchedOrder } from './tracking.js';
@@ -43,7 +43,9 @@ export interface Signals {
 
 export interface SimulationResult {
   options: Omit<SimulationOptions, 'webhookSecret'>;
-  endedBecause: 'all orders delivered' | 'time limit' | 'interrupted';
+  endedBecause: 'all orders delivered' | 'no order left that could be delivered' | 'time limit' | 'interrupted';
+  /** Why orders could not be delivered: "payment webhook: 400 INVALID_SIGNATURE" -> how many. */
+  stuck: Map<string, number>;
   startMs: number;
   elapsedS: number;
   ledger: Ledger;
@@ -52,6 +54,7 @@ export interface SimulationResult {
   finalOrders: Map<string, FinalOrder | null>;
   streams: StreamResult[];
   replies: ReplyCount[];
+  resets: Reset[];
   offersIgnored: number;
   lateAcceptsRefused: number;
   offersFromOlderRuns: number;
@@ -91,8 +94,17 @@ export async function runSimulation(
   setMaxListeners(0, stop);
 
   const ledger = new Ledger(new Map(actors.riders.map((rider) => [rider.id, rider.capacity])));
+  // Orders that can no longer be delivered -> why. One order counts once, with its first reason.
+  const stuckOrders = new Map<string, string>();
+  function giveUp(orderId: string, step: string, reply: Reply): void {
+    if (!stuckOrders.has(orderId)) stuckOrders.set(orderId, `${step}: ${reply.status || 'no reply'} ${reply.code}`);
+  }
+  // An order whose READY got no answer may still be delivered. It is then not stuck after all.
+  const stillStuck = () => [...stuckOrders].filter(([orderId]) => (ledger.orders.get(orderId)?.deliveredAtMs ?? null) === null);
+
   const world: RiderWorld = {
     api,
+    giveUp,
     ledger,
     stop,
     speed: options.speed,
@@ -125,7 +137,6 @@ export async function runSimulation(
   const limitTimer = setTimeout(() => timeLimit.abort(), options.limitS * 1_000);
   const customerTokens = new Map<string, string>();
   const restaurantTokens = new Map<string, string>();
-  let ordersStuck = 0; // could not be paid or made READY, so they can never be delivered
 
   async function placeOrder(i: number): Promise<void> {
     await sleep(startMs + (i * options.durationS * 1_000) / orders - Date.now(), stop);
@@ -139,12 +150,12 @@ export async function runSimulation(
     do drop = randomPointNear(pickups[r]!, DROP_WITHIN_KM);
     while (watch && haversineKm(pickups[r]!, drop) < WATCHED_DROP_AT_LEAST_KM);
 
-    const created = await api.callWithRetry('create order', 'POST', '/api/orders', {
+    const created = await api.call('create order', 'POST', '/api/orders', {
       token: customer.token,
       headers: { 'idempotency-key': randomUUID() },
       body: { restaurant_id: restaurant.id, items: [{ name: 'Simulated Dosa', qty: 1, price: 120.5 }], drop },
     });
-    if (!succeeded(created)) return void ordersStuck++;
+    if (!succeeded(created)) return giveUp(`not created ${i}`, 'create order', created);
     const orderId: string = created.body.id;
     ledger.orderCreated(orderId);
     world.trips.set(orderId, { pickup: pickups[r]!, drop });
@@ -154,22 +165,22 @@ export async function runSimulation(
 
     if (stop.aborted) return;
     const paid = await pay(api, webhookSecret, orderId, created.body.total);
-    if (!succeeded(paid)) return void ordersStuck++;
+    if (!succeeded(paid)) return giveUp(orderId, 'payment webhook', paid);
 
     if (stop.aborted) return;
     ledger.readySent(orderId, Date.now());
-    const ready = await api.callWithRetry('READY', 'POST', `/api/orders/${orderId}/status`, {
+    const ready = await api.call('READY', 'POST', `/api/orders/${orderId}/status`, {
       token: restaurant.token,
       body: { status: 'READY' },
     });
-    if (!succeeded(ready)) ordersStuck++;
+    if (!succeeded(ready)) giveUp(orderId, 'READY', ready);
   }
   const placing = Promise.all(Array.from({ length: orders }, (_, i) => placeOrder(i))).then(() => {});
 
   // Watch the progress until everything is delivered or something stops the run.
   let nextLogMs = startMs + 10_000;
   while (!stop.aborted) {
-    if (ledger.deliveredCount() + ordersStuck >= orders) finished.abort();
+    if (ledger.deliveredCount() + stillStuck().length >= orders) finished.abort();
     if (Date.now() >= nextLogMs) {
       nextLogMs += 10_000;
       const seconds = Math.round((Date.now() - startMs) / 1_000);
@@ -180,7 +191,13 @@ export async function runSimulation(
   clearTimeout(limitTimer);
   const elapsedS = (Date.now() - startMs) / 1_000;
   const interrupted = signals.stop.aborted || signals.hurry.aborted;
-  const endedBecause = interrupted ? 'interrupted' : timeLimit.signal.aborted ? 'time limit' : 'all orders delivered';
+  const endedBecause = interrupted
+    ? 'interrupted'
+    : timeLimit.signal.aborted
+      ? 'time limit'
+      : ledger.deliveredCount() >= orders
+        ? 'all orders delivered'
+        : 'no order left that could be delivered';
   log(`Stopped after ${elapsedS.toFixed(1)} s (${endedBecause}). Reading every order back...`);
 
   const finalOrders = new Map<string, FinalOrder | null>();
@@ -195,7 +212,7 @@ export async function runSimulation(
     streams = await finishStreams([...world.watched.values()], (id) => ledger.orders.get(id)!.deliveredAtMs !== null);
 
     await forEachOf([...ledger.orders.keys()], async (orderId) => {
-      const reply = await api.callWithRetry('read order', 'GET', `/api/orders/${orderId}`, { token: customerTokens.get(orderId)! });
+      const reply = await api.callRetryingReset('read order', 'GET', `/api/orders/${orderId}`, { token: customerTokens.get(orderId)! });
       finalOrders.set(orderId, succeeded(reply) ? { status: reply.body.status, riderId: reply.body.rider_id } : null);
     });
     finalCheck = ledger.checkFinal(finalOrders);
@@ -204,7 +221,7 @@ export async function runSimulation(
     // searching for riders for them during the next run.
     const unassigned = [...finalOrders].filter(([, final]) => final && !final.riderId && final.status !== 'CANCELLED');
     await forEachOf(unassigned, async ([orderId]) => {
-      const reply = await api.callWithRetry('cancel leftover', 'POST', `/api/orders/${orderId}/status`, {
+      const reply = await api.call('cancel leftover', 'POST', `/api/orders/${orderId}/status`, {
         token: restaurantTokens.get(orderId)!,
         body: { status: 'CANCELLED' },
       });
@@ -214,9 +231,13 @@ export async function runSimulation(
   // A second Ctrl+C ends the wait; finalCheck is then still null.
   await Promise.race([verify(), aborted(signals.hurry)]);
 
+  const stuck = new Map<string, number>();
+  for (const [, reason] of stillStuck()) stuck.set(reason, (stuck.get(reason) ?? 0) + 1);
+
   return {
     options: { baseUrl, orders, ...rest },
     endedBecause,
+    stuck,
     startMs,
     elapsedS,
     ledger,
@@ -224,6 +245,7 @@ export async function runSimulation(
     finalOrders,
     streams,
     replies: api.counts(),
+    resets: api.resets(),
     offersIgnored: world.offersIgnored,
     lateAcceptsRefused: world.lateAcceptsRefused,
     offersFromOlderRuns: world.offersFromOlderRuns,
@@ -241,14 +263,14 @@ async function createActors(api: Api, options: SimulationOptions, near: Point): 
   return reply.body;
 }
 
-/** Plays the payment provider, like scripts/pay.ts. A retry repeats the same event id. */
+/** Plays the payment provider, like scripts/pay.ts. */
 function pay(api: Api, secret: string, orderId: string, amount: number) {
   const body = JSON.stringify({
     id: `evt_sim_${randomUUID()}`,
     type: 'payment.succeeded',
     data: { order_id: orderId, amount },
   });
-  return api.callWithRetry('payment webhook', 'POST', '/api/payments/webhook', {
+  return api.call('payment webhook', 'POST', '/api/payments/webhook', {
     headers: { 'x-signature': signPayload(secret, body, Math.floor(Date.now() / 1_000)) },
     body,
   });
