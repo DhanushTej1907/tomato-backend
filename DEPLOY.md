@@ -1,4 +1,4 @@
-# Deploying
+# Deploying RiderFlow
 
 The live service runs on three free services:
 
@@ -63,14 +63,14 @@ Render builds from GitHub, so `render.yaml` must be on GitHub first. Commit and 
 1. Sign in at https://dashboard.render.com with GitHub.
 2. Click **New**, then **Blueprint**.
 3. Connect the GitHub account if asked, and pick this repository and the `main` branch.
-4. Render reads `render.yaml` and shows one web service, `tomato-backend`, on the **Free** plan.
+4. Render reads `render.yaml` and shows one web service, `tomato-backend`, on the **Free** plan. That is RiderFlow under its earlier name: keep it, because a new name in `render.yaml` could create a second service.
 5. It asks for the five values marked `sync: false`. Paste them here and nowhere else:
 
    | Key | Value |
    |---|---|
    | `DATABASE_URL` | the edited Neon direct string from step 1 |
    | `REDIS_URL` | the Upstash `rediss://` URL from step 2 |
-   | `PAYMENT_WEBHOOK_SECRET` | the secret in `docs/BRIEF.md`, "Test hooks" |
+   | `PAYMENT_WEBHOOK_SECRET` | the secret shared with the payment provider, which signs its webhooks with it |
    | `GEMINI_API_KEY` | your key from https://aistudio.google.com/apikey |
    | `EVAL_KEY` | a long random text that only you know, see below |
 

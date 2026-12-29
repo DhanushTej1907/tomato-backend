@@ -149,7 +149,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
       schema: {
         summary: 'Decline an offer',
         description:
-          'Rider only, and only for the rider id in the token. Not in the brief: our own endpoint. Closes the ' +
+          'Rider only, and only for the rider id in the token. Closes the ' +
           'pending offer and offers the order to the next rider at once. No body. Errors: 404 OFFER_NOT_FOUND; ' +
           '403 FORBIDDEN; 409 OFFER_EXPIRED, OFFER_ALREADY_ACCEPTED, OFFER_DECLINED (a repeated decline), OFFER_CANCELLED.',
         tags: ['riders'],

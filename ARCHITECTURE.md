@@ -1,4 +1,6 @@
-# Architecture
+# RiderFlow architecture
+
+Real-time food delivery dispatch platform.
 
 > **Status: design, written before the code.** Update each section as the code for it lands, and delete this line at the end. Items marked *(default)* are choices that can still change.
 
@@ -56,7 +58,7 @@ Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an 
 
 This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs shows it from there. `POST /api/orders/:id/status` takes `{"status"}`. "Who" always means a party to this order: its customer, its restaurant, its assigned rider, or an admin (`canViewOrder`). The read-only admin can change nothing.
 
-- Rider assignment is a field (`rider_id`), not a status, so the five states stay as the brief wrote them.
+- Rider assignment is a field (`rider_id`), not a status, so the five states stay as the original requirements define them.
 - **Check order**, first failure answers: not a party 403 `FORBIDDEN`; read-only admin 403 `READ_ONLY_ADMIN`; same status 200; restaurant asks ACCEPTED on PLACED 409 `PAYMENT_PENDING`; pair not in the table 409 `INVALID_TRANSITION`; wrong role for the move 403 `FORBIDDEN`; restaurant cancelling a READY order a rider already has 409 `RIDER_ALREADY_ASSIGNED`.
 - A restaurant that sends ACCEPTED for an unpaid order gets 409 `PAYMENT_PENDING`. Once paid, it gets 200 and nothing changes.
 - Asking for the current status again returns 200 with no new event *(default)*. Any other illegal move returns 409 `INVALID_TRANSITION`.
@@ -69,7 +71,7 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 
 **Idempotent creation.** `Idempotency-Key` is required (missing or blank: 400). `UNIQUE (customer_id, idempotency_key)` with `INSERT ... ON CONFLICT DO NOTHING` means parallel repeats create one order: a second insert waits for the first to commit, then inserts nothing, and we read the winner's row. Each order stores `request_hash`, a SHA-256 of the request in normalized form (defaults filled in, alias resolved, unknown fields dropped). A repeat with the same hash returns the original order with the same 201 and the header `Idempotent-Replayed: true`; a different hash gives 422 `IDEMPOTENCY_KEY_REUSED`. Keys are per customer, so two customers may use the same key. The creation writes an `order_events` row (null → PLACED) in the same transaction.
 
-**Order body** *(default; the brief gives none)*. `{"restaurant_id", "items": [{"name", "qty", "price"}], "drop": {"lat", "lng"}}`, prices in rupees.
+**Order body** *(default; the requirements give none)*. `{"restaurant_id", "items": [{"name", "qty", "price"}], "drop": {"lat", "lng"}}`, prices in rupees.
 - Only `restaurant_id` is required; `restaurantId` is accepted too. Missing: 400. Unknown restaurant: 404 `RESTAURANT_NOT_FOUND`.
 - Left out, the rest get defaults: items = one "Item" at ₹100, qty = 1, price = ₹100, name = "Item", drop = a random point within 3 km of the restaurant.
 - A field that is sent must be valid, or it is a 400: 1 to 30 items, qty an integer from 1 to 20, price from ₹0 to ₹10,000, real coordinates.
@@ -147,7 +149,7 @@ Constraints back this up if the code ever has a bug, and their refusals are 409s
 - `offers`: unique `(order_id) WHERE status = 'PENDING'`, unique `(order_id) WHERE status = 'ACCEPTED'`, unique `(rider_id) WHERE status = 'PENDING'`
 - `riders`: `CHECK (active_load BETWEEN 0 AND capacity)`
 
-The answer is 200 `{"offer_id", "order_id", "status": "ACCEPTED", "order"}`, where `order` is the order JSON with `rider_id` and `batch_id` *(default; the brief gives no body)*. After the commit `tryFormBatch` runs (see "Batching"), the order's in-memory search is forgotten, and if the rider still has room, `searchWaitingOrders(riderId, 2)` runs in the background (not awaited, so the accept never waits for Redis): while the rider held a PENDING offer every search skipped them, so waiting orders should not sit until their next retry.
+The answer is 200 `{"offer_id", "order_id", "status": "ACCEPTED", "order"}`, where `order` is the order JSON with `rider_id` and `batch_id` *(default; the requirements give no body)*. After the commit `tryFormBatch` runs (see "Batching"), the order's in-memory search is forgotten, and if the rider still has room, `searchWaitingOrders(riderId, 2)` runs in the background (not awaited, so the accept never waits for Redis): while the rider held a PENDING offer every search skipped them, so waiting orders should not sit until their next retry.
 
 Redis only helps: it finds nearby riders and holds the jobs. If Redis is wrong, slow or empty, no order is assigned twice, and accept never touches Redis at all.
 
@@ -189,7 +191,7 @@ They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job
 
 `src/modules/riders/location.ts` is the whole store; `POST /api/riders/:id/location` and eval write through it, and dispatch and tracking read through it.
 
-**A ping** (`{"lat", "lng"}`, or the aliases `latitude`/`longitude`, since the brief gives no body) is checked, then sent as one pipeline: `GEOADD riders:geo` and `ZADD riders:seen <time in ms>`. That is **one round trip but two Redis commands**, and Upstash bills commands: 100 riders pinging every 5 s is 40 commands a second, 4,800 for a 2-minute load test. Postgres is not touched: the signed token already proves the rider id. A new position replaces the old one, so memory stays flat at one entry per rider. The answer is 202 `{"received": true}`.
+**A ping** (`{"lat", "lng"}`, or the aliases `latitude`/`longitude`, since the requirements give no body) is checked, then sent as one pipeline: `GEOADD riders:geo` and `ZADD riders:seen <time in ms>`. That is **one round trip but two Redis commands**, and Upstash bills commands: 100 riders pinging every 5 s is 40 commands a second, 4,800 for a 2-minute load test. Postgres is not touched: the signed token already proves the rider id. A new position replaces the old one, so memory stays flat at one entry per rider. The answer is 202 `{"received": true}`.
 
 - **Pipeline, not MULTI.** A pipeline only batches the round trip; it is not atomic. If `GEOADD` lands and `ZADD` fails, the rider has a new position with an old time, so searches treat them as offline until the next ping. That is the safe direction, so a transaction is not worth it.
 - **Latitude limit.** Redis GEO cannot store latitudes beyond ±85.05112878, so the schema refuses them with 400 instead of letting Redis fail.
@@ -356,7 +358,7 @@ So the faster delivery comes from the free riders, and batching itself saves dis
 
 **CORS** (`@fastify/cors` in `app.ts`). A page on another address may read our answers only if the server allows that address. `CORS_ORIGINS` lists them; `*`, a path or a final `/` stops the server at startup. No cookies are used. It runs before the rate limiter, so a page can read a 429, and the browser's `OPTIONS` questions use up nobody's limit. CORS protects nothing by itself (curl ignores it): tokens do. The tracking stream needs no extra code, because `startSse` copies the headers.
 
-**Reads.** `GET /api/orders` is one endpoint for all roles; `visibleTo()` is `canViewOrder()` as a WHERE condition. Pages use `limit` and `offset`: simple, but an order created while somebody pages can move one entry to the next page. `GET /api/riders/:id/offers` keeps the exact shape of the brief; `?details=true` adds the time left (by the database clock), the restaurant and both stops.
+**Reads.** `GET /api/orders` is one endpoint for all roles; `visibleTo()` is `canViewOrder()` as a WHERE condition. Pages use `limit` and `offset`: simple, but an order created while somebody pages can move one entry to the next page. `GET /api/riders/:id/offers` keeps the exact shape the requirements set; `?details=true` adds the time left (by the database clock), the restaurant and both stops.
 
 ## Demo
 

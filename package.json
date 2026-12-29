@@ -1,8 +1,8 @@
 {
-  "name": "tomato-backend",
+  "name": "riderflow",
   "version": "0.1.0",
   "private": true,
-  "description": "Tomato:Live food-delivery dispatch backend",
+  "description": "RiderFlow: real-time food delivery dispatch platform",
   "type": "module",
   "engines": {
     "node": ">=24 <25"

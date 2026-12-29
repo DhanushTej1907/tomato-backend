@@ -45,7 +45,7 @@ export function formatReport(result: SimulationResult): string[] {
   const waiting = open.filter((order) => order.readySentAtMs !== null && order.acceptedBy.length === 0).length;
 
   const partial = result.endedBecause === 'interrupted' ? '  *** PARTIAL: the run was interrupted ***' : '';
-  lines.push('', `===== Simulation report =====${partial}`);
+  lines.push('', `===== RiderFlow simulation report =====${partial}`);
   row('server', options.baseUrl);
   row('load', `${options.orders} orders over ${options.durationS} s, ${options.riders} riders, ${options.customers} customers`);
   row('rider speed', `${options.speed} x 20 km/h, ${Math.round(options.ignoreRate * 100)} % of offers ignored`);

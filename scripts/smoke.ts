@@ -24,7 +24,7 @@ if (evalKey && !/^[\x21-\x7e]{16,200}$/.test(evalKey)) {
   process.exit(1);
 }
 
-console.log(`Smoke test against ${baseUrl} (the first request can take a minute if the server is asleep)\n`);
+console.log(`RiderFlow smoke test against ${baseUrl} (the first request can take a minute if the server is asleep)\n`);
 
 const results = await runSmokeChecks(baseUrl, evalKey);
 for (const result of results) {

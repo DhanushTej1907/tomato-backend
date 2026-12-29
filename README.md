@@ -1,6 +1,8 @@
-# Tomato:Live dispatch backend
+# RiderFlow
 
-Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
+**Real-time food delivery dispatch platform**
+
+RiderFlow is the backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 > Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), `POST /api/eval/actors` for automated tests, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator), [batching](#batching-before-and-after) of two orders on one route, and the endpoints a [website](#for-the-website) needs.
@@ -276,7 +278,7 @@ How it works and why: [ARCHITECTURE.md](ARCHITECTURE.md), "The website's needs" 
 
 ## Deployment
 
-Live: https://tomato-backend-ews6.onrender.com.
+Live: https://tomato-backend-ews6.onrender.com (the address, the test logins and the database names keep the project's earlier name).
 
 It runs on Render (app), Neon (Postgres) and Upstash (Redis), all free tiers. [`render.yaml`](render.yaml) describes the service, and [DEPLOY.md](DEPLOY.md) gives the setup step by step. Each deploy runs the migrations and the test-login seed before it starts the server.
 
@@ -345,3 +347,4 @@ The payment webhook and `/health` have no limit. An open live stream counts as o
 | AI support and delay reasons | Wrote `POST /api/support/ask` (Gemini words the reply around blanks, our code fills in the facts, a guard refuses any fact the AI wrote itself, a template answers when the AI cannot), `classifyDelay`, `GET /api/admin/delays` and 71 tests with a fake AI; compared models and Google APIs with 12 real requests and found that only `gemini-3.8-flash` gave the 503s; checked Google's current docs and found that the SDK's default retries and follow-up requests would have used quota uncounted | Asked for the guard to cover ETA and delay reason too, a daily limit for the whole server, minimal data to Gemini and at most 5 real requests; read and approved the plan; corrected `RIDER_FAR_AWAY`, which would have called every rider 4 km away late the moment they accepted; doubted that the 503s were just a busy Google, tried `gemini-3.5-flash-lite` and asked for the comparison |
 | Batching | Wrote the scoring functions, `formBatch` after the accept, the batch ETA for tracking and support, `pickup` and `batch_id` on the order, the simulator changes and 30 tests. A failing test showed that one of its own examples was a 31.6 % detour and that another test passed for the wrong reason; fixed both. Removed the row lock on purpose to see a test fail. Measured three versions, three runs each | Set the rules before the plan: accept transaction unchanged, 30 % limit with an example, no waiting for a batch, first customer protected, cancel behaviour, honest before and after numbers. Approved writing `batch_id` after the accept and asking free riders first, on condition that the runs show no clear loss |
 | Backend for the website | Listed the calls each page needs, then wrote CORS, `GET /api/orders`, `GET /api/restaurants`, offer details, the demo session and payment, `EVAL_KEY` and their tests. Found that the public admin login would have shown visitors each other's demos, and that the open eval endpoint got around the demo limits. Played a whole demo in a real browser from another address, checked that a third address is blocked, ran the simulator twice (300 orders, also with 1 customer) and counted the Redis commands of one demo (84) | Set the rules: no secret in the browser, the same payment code as the webhook, demos kept apart, accept code and rate limits unchanged. Approved the plan and the `@fastify/cors` package. Asked for `EVAL_KEY`, 80 of 100 AI requests for demos and the `DEMO_LIMIT_REACHED` code |
+| Rename to RiderFlow | Changed the name in the docs, `/docs`, `package.json` and script titles, reworded the mentions of the original brief, and listed the internal names it left alone | Chose the name and subtitle, and set the rule that nothing the running system depends on may change |

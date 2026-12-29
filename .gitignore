@@ -9,7 +9,7 @@ coverage/
 .env.*
 !.env.example
 
-# the organisers' text, kept on your PC only
+# the original requirements, kept on your PC only
 docs/BRIEF.md
 
 .claude/settings.local.json

@@ -140,9 +140,9 @@ export async function buildApp({
     openapi: {
       openapi: '3.1.0',
       info: {
-        title: 'Tomato:Live dispatch API',
+        title: 'RiderFlow API',
         description:
-          'Food-delivery dispatch backend. Errors always look like {"error": {"code", "message", "details", "request_id"}}. ' +
+          'Real-time food delivery dispatch platform. Errors always look like {"error": {"code", "message", "details", "request_id"}}. ' +
           'Log in with POST /api/auth/login, then click Authorize and paste the token.',
         version: '0.1.0',
       },
