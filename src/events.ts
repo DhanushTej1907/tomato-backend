@@ -3,6 +3,7 @@
 // (live tracking re-reads Postgres on each heartbeat to cover that, see tracking/hub.ts).
 import { EventEmitter } from 'node:events';
 import type { orderStatus } from './db/schema.js';
+import type { Point } from './lib/geo.js';
 
 type OrderStatus = (typeof orderStatus.enumValues)[number];
 
@@ -21,12 +22,29 @@ export interface RiderMove {
   atMs: number;
 }
 
+/** One of the two orders of a batch, with what tracking needs for the other one's ETA. */
+export interface BatchOrder {
+  orderId: string;
+  status: OrderStatus;
+  assignedAtMs: number;
+  restaurant: Point;
+  drop: Point;
+}
+
+/** Two orders became one route. `first` is delivered first. */
+export interface BatchFormed {
+  first: BatchOrder;
+  second: BatchOrder;
+}
+
 /** Every event and the arguments its listeners receive. */
 interface AppEvents {
   /** A rider pinged after 75 s with no pings at all: dispatch wakes up (see dispatch/runner.ts). */
   ridersReturned: [];
   /** Emitted after the transaction commits, never inside it: a rolled-back change is never shown. */
   orderUpdated: [OrderUpdate];
+  /** Emitted after the batch is committed. */
+  batchFormed: [BatchFormed];
   /** Emitted after the ping is stored in Redis. */
   riderMoved: [RiderMove];
 }

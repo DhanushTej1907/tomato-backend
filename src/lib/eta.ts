@@ -16,6 +16,45 @@ export interface EtaInput {
   rider: Point | null;
   restaurant: Point;
   drop: Point;
+  /** The other order of the batch, if there is one. */
+  mate?: RouteMate | null;
+}
+
+/** The other order of a batch: two orders that one rider carries on one route. */
+export interface RouteMate {
+  status: string;
+  restaurant: Point;
+  drop: Point;
+  /** True if the mate is delivered before this order. */
+  deliveredFirst: boolean;
+}
+
+/** The order the rider accepted first is delivered first, so the first customer never waits behind the second. */
+export function isDeliveredFirst(
+  a: { orderId: string; assignedAtMs: number },
+  b: { orderId: string; assignedAtMs: number },
+): boolean {
+  // The id only makes a tie come out the same way every time.
+  return a.assignedAtMs !== b.assignedAtMs ? a.assignedAtMs < b.assignedAtMs : a.orderId < b.orderId;
+}
+
+/** The length of a trip through these points, in a straight line from each to the next. */
+export function routeKm(points: Point[]): number {
+  let km = 0;
+  for (let i = 1; i < points.length; i++) km += haversineKm(points[i - 1]!, points[i]!);
+  return km;
+}
+
+/**
+ * The stops the rider still makes up to and including this customer. A batch is driven as:
+ * both restaurants, then both customers. A stop already made, or cancelled, is left out.
+ */
+function stopsAhead({ status, restaurant, drop, mate }: Omit<EtaInput, 'rider'>): Point[] {
+  const own = { status, restaurant, drop };
+  const inOrder = !mate ? [own] : mate.deliveredFirst ? [mate, own] : [own, mate];
+  const pickups = inOrder.filter((order) => order.status === 'READY').map((order) => order.restaurant);
+  const mateDropComesFirst = mate?.deliveredFirst && (mate.status === 'READY' || mate.status === 'PICKED_UP');
+  return [...pickups, ...(mateDropComesFirst ? [mate.drop] : []), drop];
 }
 
 /**
@@ -24,18 +63,17 @@ export interface EtaInput {
  *
  * - READY (rider assigned, not picked up yet): rider -> restaurant, then restaurant -> customer.
  * - PICKED_UP: rider -> customer.
+ * - In a batch the other order's stops on the way count too. So the second customer's estimate
+ *   includes the drive to the first customer.
  *
  * No preparation time is added: a rider is assigned only once the restaurant has marked
  * the order READY, so the food is already waiting.
  */
-export function estimateEtaMinutes({ status, rider, restaurant, drop }: EtaInput): number | null {
+export function estimateEtaMinutes({ rider, ...order }: EtaInput): number | null {
   if (!rider) return null;
+  if (order.status !== 'READY' && order.status !== 'PICKED_UP') return null;
 
-  let km: number;
-  if (status === 'READY') km = haversineKm(rider, restaurant) + haversineKm(restaurant, drop);
-  else if (status === 'PICKED_UP') km = haversineKm(rider, drop);
-  else return null;
-
+  const km = routeKm([rider, ...stopsAhead(order)]);
   const minutes = ((km * ROAD_FACTOR) / AVERAGE_SPEED_KMH) * 60;
   // At least 1 minute until DELIVERED: a rider standing at the door still has to hand it over.
   return Math.max(1, Math.ceil(minutes));

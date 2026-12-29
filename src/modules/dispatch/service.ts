@@ -31,7 +31,7 @@ export async function processJob(name: string, data: unknown, jobId: string): Pr
   logProblem({ name, jobId }, 'dispatch: unknown job name, ignored');
 }
 
-/** find-rider: offer the order to the nearest free rider, or schedule the next try. */
+/** find-rider: offer the order to the best rider (batch, then free, then busy; nearest first), or schedule the next try. */
 export async function runFindRider(data: FindRiderData, jobId: string): Promise<void> {
   const { orderId, round, attempt } = data;
   const base = { orderId, round, attempt };
@@ -55,12 +55,12 @@ export async function runFindRider(data: FindRiderData, jobId: string): Promise<
   if (order.hasPendingOffer) return logDecision({ ...base, reason: 'ALREADY_OFFERED' });
 
   const radiusKm = radiusKmFor(round, attempt);
-  const nearby = await findNearby(order.pickupLat, order.pickupLng, radiusKm);
-  const candidates = await pickCandidates(orderId, round, nearby);
+  const nearby = await findNearby(order.restaurant.lat, order.restaurant.lng, radiusKm);
+  const candidates = await pickCandidates(orderId, order, round, nearby);
 
   for (const rider of candidates) {
     const result = await createOffer(orderId, rider.riderId, round);
-    const fields = { ...base, riderId: rider.riderId, distanceKm: rider.distanceKm, radiusKm };
+    const fields = { ...base, riderId: rider.riderId, distanceKm: rider.distanceKm, group: rider.group, radiusKm };
 
     if (result.kind === 'OFFERED') {
       logDecision({ ...fields, reason: 'OFFERED', offerId: result.offerId });

@@ -32,7 +32,7 @@ function recorder() {
 }
 
 function facts(fields: Partial<OrderFacts> = {}): OrderFacts {
-  return { orderId: randomUUID(), status: 'READY', riderId: null, restaurant: RESTAURANT, drop: DROP, ...fields };
+  return { orderId: randomUUID(), status: 'READY', riderId: null, restaurant: RESTAURANT, drop: DROP, mate: null, ...fields };
 }
 
 /** Loaders that answer at once with these facts and positions. */

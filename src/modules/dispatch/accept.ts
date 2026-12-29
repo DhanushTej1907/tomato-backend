@@ -10,8 +10,9 @@ import { config } from '../../config.js';
 import { db } from '../../db/client.js';
 import { getPgError, PG_CHECK_VIOLATION, PG_UNIQUE_VIOLATION } from '../../db/errors.js';
 import { offers, orders, riders } from '../../db/schema.js';
-import { announceOrder } from '../../events.js';
+import { announceOrder, events } from '../../events.js';
 import { AppError } from '../../lib/errors.js';
+import { tryFormBatch } from './batch.js';
 import { ACCEPT_SEARCH_LIMIT, onOfferDeclined, searchWaitingOrders } from './hooks.js';
 import { logDecision, logProblem } from './log.js';
 import { forgetSearch } from './searches.js';
@@ -98,6 +99,13 @@ export async function acceptOffer(riderId: string, offerId: string): Promise<Acc
   }
 
   logDecision({ orderId: order.id, riderId, offerId, reason: 'OFFER_ACCEPTED' });
+  // After the commit: if this order and the rider's other one fit on one route, mark them as a
+  // batch. Announced before the order itself, so its first ETA already counts the first drop.
+  const batch = await tryFormBatch(riderId, order.id);
+  if (batch) {
+    order = { ...order, batchId: batch.batchId };
+    events.emit('batchFormed', { first: batch.first, second: batch.second });
+  }
   // After the commit: watchers of this order now see the rider and an ETA.
   announceOrder(order);
   // After the commit, memory only: the order needs no more searching.

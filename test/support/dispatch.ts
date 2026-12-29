@@ -14,6 +14,15 @@ export function kmNorth(km: number) {
   return { lat: CENTER.lat + km / 111.2, lng: CENTER.lng };
 }
 
+/** A point this many km north and east of another (negative: south, west). */
+export function kmFrom(point: { lat: number; lng: number }, north: number, east: number) {
+  const kmPerDegree = 111.195;
+  return {
+    lat: point.lat + north / kmPerDegree,
+    lng: point.lng + east / (kmPerDegree * Math.cos((point.lat * Math.PI) / 180)),
+  };
+}
+
 /** The rider pings from `km` km north of the restaurant, now. */
 export async function pingAt(riderId: string, km: number): Promise<void> {
   const point = kmNorth(km);

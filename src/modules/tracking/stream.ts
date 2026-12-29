@@ -9,8 +9,11 @@ import type { SseOut } from './sse.js';
 import {
   buildView,
   FINAL_STATUSES,
+  mergeMate,
+  mergeMateStatus,
   mergeOrder,
   mergePosition,
+  type BatchMate,
   type KnownPosition,
   type OrderFacts,
   type OrderStatus,
@@ -22,6 +25,10 @@ import {
 export type Change =
   /** The order's status or rider, from an announcement or a heartbeat re-read. */
   | { kind: 'order'; status: OrderStatus; riderId: string | null }
+  /** The order is in a batch with this one (null: a read that found no batch). */
+  | { kind: 'mate'; mate: BatchMate | null }
+  /** Another order of the same rider changed. Only matters if it is the batch mate. */
+  | { kind: 'mateStatus'; orderId: string; status: OrderStatus }
   /**
    * A read of the location store. available: false means Redis could not be reached.
    * position is the rider's position, or null if none is stored.
@@ -97,6 +104,8 @@ export class TrackStream {
       mergeOrder(state, change);
       return;
     }
+    if (change.kind === 'mate') return mergeMate(state, change.mate);
+    if (change.kind === 'mateStatus') return mergeMateStatus(state, change.orderId, change.status);
     state.positionUnavailable = !change.available;
     if (change.position) mergePosition(state, change.position);
   }

@@ -9,14 +9,15 @@ import { lockOrder } from '../../db/locks.js';
 import { offers, orders, restaurants, riders } from '../../db/schema.js';
 import { EARTH_RADIUS_KM, type Point } from '../../lib/geo.js';
 import type { NearbyRider } from '../riders/location.js';
+import { rankRiders, type RiderGroup, type RouteOrder } from './scoring.js';
 
 export interface DispatchOrder {
   status: string;
   riderId: string | null;
   hasPendingOffer: boolean;
-  // Where the rider must go first: the restaurant.
-  pickupLat: number;
-  pickupLng: number;
+  // Where the rider must go first, and then the customer.
+  restaurant: Point;
+  drop: Point;
 }
 
 /** The order, its restaurant's position, and whether it has a PENDING offer, in one query. */
@@ -25,8 +26,8 @@ export async function loadOrderForDispatch(orderId: string): Promise<DispatchOrd
     .select({
       status: orders.status,
       riderId: orders.riderId,
-      pickupLat: restaurants.lat,
-      pickupLng: restaurants.lng,
+      restaurant: { lat: restaurants.lat, lng: restaurants.lng },
+      drop: { lat: orders.dropLat, lng: orders.dropLng },
       hasPendingOffer: sql<boolean>`EXISTS (SELECT 1 FROM offers WHERE offers.order_id = ${orders.id} AND offers.status = 'PENDING')`,
     })
     .from(orders)
@@ -37,12 +38,19 @@ export async function loadOrderForDispatch(orderId: string): Promise<DispatchOrd
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export type RankedRider = NearbyRider & { group: RiderGroup };
+
 /**
- * Of the riders Redis found nearby (nearest first), keeps those who can take this order
- * now, in the same order: ACTIVE, below capacity, holding no PENDING offer, and not
- * already asked about this order in this round. One query, however many riders.
+ * Of the riders Redis found nearby, keeps those who can take this order now: ACTIVE, below
+ * capacity, holding no PENDING offer, and not already asked about this order in this round.
+ * They come back best first (rankRiders in scoring.ts). At most two queries, however many riders.
  */
-export async function pickCandidates(orderId: string, round: number, nearby: NearbyRider[]): Promise<NearbyRider[]> {
+export async function pickCandidates(
+  orderId: string,
+  order: DispatchOrder,
+  round: number,
+  nearby: NearbyRider[],
+): Promise<RankedRider[]> {
   // Redis ids are written only by our code, but a stray non-UUID would make Postgres fail
   // the whole query, so it is dropped here instead.
   const ids = nearby.map((rider) => rider.riderId).filter((id) => UUID.test(id));
@@ -58,7 +66,7 @@ export async function pickCandidates(orderId: string, round: number, nearby: Nea
     .where(and(eq(offers.orderId, orderId), eq(offers.riderId, riders.id), eq(offers.round, round)));
 
   const rows = await db
-    .select({ id: riders.id })
+    .select({ id: riders.id, activeLoad: riders.activeLoad })
     .from(riders)
     .where(
       and(
@@ -69,8 +77,32 @@ export async function pickCandidates(orderId: string, round: number, nearby: Nea
         notExists(askedThisRound),
       ),
     );
-  const free = new Set(rows.map((row) => row.id));
-  return nearby.filter((rider) => free.has(rider.riderId));
+  const allowed = new Set(rows.map((row) => row.id));
+  const openOrders = await openOrdersByRider(rows.filter((row) => row.activeLoad > 0).map((row) => row.id));
+  const candidates = nearby
+    .filter((rider) => allowed.has(rider.riderId))
+    .map((rider) => ({ ...rider, openOrders: openOrders.get(rider.riderId) ?? [] }));
+  return rankRiders(order, candidates);
+}
+
+/** The orders these riders carry now. Only used to sort: the accept checks everything that matters. */
+async function openOrdersByRider(riderIds: string[]): Promise<Map<string, RouteOrder[]>> {
+  const byRider = new Map<string, RouteOrder[]>();
+  if (riderIds.length === 0) return byRider;
+  const rows = await db
+    .select({
+      riderId: orders.riderId,
+      status: orders.status,
+      restaurant: { lat: restaurants.lat, lng: restaurants.lng },
+      drop: { lat: orders.dropLat, lng: orders.dropLng },
+    })
+    .from(orders)
+    .innerJoin(restaurants, eq(restaurants.id, orders.restaurantId))
+    .where(and(inArray(orders.riderId, riderIds), inArray(orders.status, ['READY', 'PICKED_UP'])));
+  for (const { riderId, ...order } of rows) {
+    byRider.set(riderId!, [...(byRider.get(riderId!) ?? []), order]);
+  }
+  return byRider;
 }
 
 export type CreateOfferResult =

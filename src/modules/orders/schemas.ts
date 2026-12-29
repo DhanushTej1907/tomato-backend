@@ -97,6 +97,8 @@ export const orderResponseSchema = z
     customer_id: z.uuid(),
     restaurant_id: z.uuid(),
     rider_id: z.uuid().nullable(),
+    // The same on both orders of a batch (one rider, one route); null for a single order.
+    batch_id: z.uuid().nullable(),
     payment_status: z.enum(['PENDING', 'PAID', 'REFUND_PENDING']),
     drop: pointSchema,
     created_at: z.string(),
@@ -114,6 +116,7 @@ export const orderResponseSchema = z
         customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
         restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
         rider_id: null,
+        batch_id: null,
         payment_status: 'PENDING',
         drop: { lat: 12.975, lng: 77.6 },
         created_at: '2026-12-23T10:15:00.000Z',
@@ -127,6 +130,8 @@ export type OrderResponse = z.infer<typeof orderResponseSchema>;
 // order as history; `rider` is the live view and is null once the rider no longer carries it.
 export const orderDetailsResponseSchema = orderResponseSchema
   .extend({
+    // The restaurant's position: where the rider collects the order.
+    pickup: pointSchema,
     rider: riderLiveSchema.nullable(),
     eta: etaSchema.nullable(),
   })
@@ -140,9 +145,11 @@ export const orderDetailsResponseSchema = orderResponseSchema
         customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
         restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
         rider_id: '9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
+        batch_id: null,
         payment_status: 'PAID',
         drop: { lat: 12.975, lng: 77.6 },
         created_at: '2026-12-23T10:15:00.000Z',
+        pickup: { lat: 12.9716, lng: 77.5946 },
         rider: {
           id: '9c8b7a6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d',
           location: { lat: 12.9731, lng: 77.5969, updated_at: '2026-12-23T10:41:05.000Z', stale: false },

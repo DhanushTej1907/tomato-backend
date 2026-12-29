@@ -311,6 +311,7 @@ export function formatOrder(order: OrderRow): OrderResponse {
     customer_id: order.customerId,
     restaurant_id: order.restaurantId,
     rider_id: order.riderId,
+    batch_id: order.batchId,
     payment_status: order.paymentStatus,
     drop: { lat: order.dropLat, lng: order.dropLng },
     created_at: order.createdAt.toISOString(),

@@ -10,10 +10,10 @@
 //
 // The bus is per process, and during a Render deploy two servers run for a while: a change
 // made on the other one is never announced here. So each heartbeat re-reads every watched
-// order (one query) and rider position (one Redis pipeline) and sends what was missed.
+// order (one query, two if any is in a batch) and rider position (one Redis pipeline) and sends what was missed.
 import type { FastifyBaseLogger } from 'fastify';
 import { config } from '../../config.js';
-import { events, type OrderUpdate, type RiderMove } from '../../events.js';
+import { events, type BatchFormed, type OrderUpdate, type RiderMove } from '../../events.js';
 import type { TrackStream } from './stream.js';
 import { assignedRiderId, loadOrderFacts, loadPositions, toKnownPosition, type OrderFacts } from './view.js';
 
@@ -86,8 +86,30 @@ function onOrderUpdated(update: OrderUpdate): void {
       watchRider(stream, assignedRiderId(update.status, update.riderId));
       stream.receive({ kind: 'order', status: update.status, riderId: update.riderId });
     }
+    // The rider's other streams: in a batch, this order's pickup, delivery or cancel changes
+    // the route of the other one too, so its ETA changes. Still no Postgres query.
+    if (update.riderId) {
+      for (const stream of [...(streamsByRider.get(update.riderId) ?? [])]) {
+        if (stream.orderId !== update.orderId) {
+          stream.receive({ kind: 'mateStatus', orderId: update.orderId, status: update.status });
+        }
+      }
+    }
   } catch (error) {
     warn({ orderId: update.orderId, reason: (error as Error).message }, 'tracking: could not forward an order update');
+  }
+}
+
+function onBatchFormed({ first, second }: BatchFormed): void {
+  try {
+    for (const stream of [...(streamsByOrder.get(first.orderId) ?? [])]) {
+      stream.receive({ kind: 'mate', mate: { ...second, deliveredFirst: false } });
+    }
+    for (const stream of [...(streamsByOrder.get(second.orderId) ?? [])]) {
+      stream.receive({ kind: 'mate', mate: { ...first, deliveredFirst: true } });
+    }
+  } catch (error) {
+    warn({ orderId: second.orderId, reason: (error as Error).message }, 'tracking: could not forward a batch');
   }
 }
 
@@ -103,6 +125,7 @@ function onRiderMoved(move: RiderMove): void {
 
 function startListening(): void {
   events.on('orderUpdated', onOrderUpdated);
+  events.on('batchFormed', onBatchFormed);
   events.on('riderMoved', onRiderMoved);
   heartbeatTimer = setInterval(() => void heartbeatTick(), config.TRACK_HEARTBEAT_SECONDS * 1000);
   // The timer alone does not keep the process alive.
@@ -111,6 +134,7 @@ function startListening(): void {
 
 function stopListening(): void {
   events.off('orderUpdated', onOrderUpdated);
+  events.off('batchFormed', onBatchFormed);
   events.off('riderMoved', onRiderMoved);
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = null;
@@ -151,6 +175,8 @@ async function heartbeatTick(): Promise<void> {
       const fact = facts?.get(stream.orderId);
       if (fact) {
         watchRider(stream, assignedRiderId(fact.status, fact.riderId));
+        // The mate first, so a newly assigned order's first ETA already counts it.
+        stream.receive({ kind: 'mate', mate: fact.mate }, nowMs);
         stream.receive({ kind: 'order', status: fact.status, riderId: fact.riderId }, nowMs);
       }
       const riderId = stream.watchedRiderId;

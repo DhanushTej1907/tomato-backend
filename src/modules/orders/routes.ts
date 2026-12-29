@@ -70,6 +70,8 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
           "Visible to the order's customer, its restaurant, its assigned rider, and admins. " +
           '`rider` (live position) and `eta` are null until a rider is assigned and after delivery or ' +
           'cancellation; if the location store is down, location_status is UNAVAILABLE. ' +
+          '`pickup` is where the restaurant is. Two orders with the same `batch_id` are one route: the rider ' +
+          'collects both, then delivers the one they accepted first. ' +
           'For live updates use GET /api/orders/{id}/track.',
         tags: ['orders'],
         security: [{ bearerAuth: [] }],

@@ -1,13 +1,14 @@
 // Reads everything the support answer and the delays list say about orders: one Postgres query
-// and one Redis round trip, however many orders. Callers check access before they call this.
+// (one more if any is in a batch) and one Redis round trip, however many orders. Callers check access before they call this.
 import { asc, eq, inArray, sql } from 'drizzle-orm';
 import { config } from '../../config.js';
 import { db } from '../../db/client.js';
 import { orderEvents, orders, restaurants } from '../../db/schema.js';
-import { haversineKm } from '../../lib/geo.js';
+import { routeKm } from '../../lib/eta.js';
+import { haversineKm, type Point } from '../../lib/geo.js';
 import type { OrderStatus } from '../orders/transitions.js';
 import type { EtaView, LocationStatus } from '../tracking/schemas.js';
-import { assignedRiderId, buildView, loadPositions, toKnownPosition } from '../tracking/view.js';
+import { assignedRiderId, buildView, loadBatchMates, loadPositions, toKnownPosition, type BatchMate } from '../tracking/view.js';
 import { classifyDelay, UNTAKEN_OFFERS_WINDOW_MIN, type DelayReason } from './delay.js';
 
 export interface OrderFacts {
@@ -50,11 +51,13 @@ export async function loadFacts(orderIds: string[]): Promise<OrderFacts[]> {
   const riderIds = rows.map(({ order }) => assignedRiderId(order.status, order.riderId)).filter((id) => id !== null);
   // null when Redis is down: buildView then says UNAVAILABLE, and everything else still works.
   const positions = await loadPositions([...new Set(riderIds)]);
+  const mates = await loadBatchMates(rows.map(({ order }) => order));
 
   return rows.map(({ order, restaurant, nowMs, untakenOffers }) => {
     const drop = { lat: order.dropLat, lng: order.dropLng };
     const riderId = assignedRiderId(order.status, order.riderId);
     const found = riderId ? positions?.get(riderId) : undefined;
+    const mate = mates.get(order.id) ?? null;
     // The same function live tracking uses, so support and tracking can never disagree.
     const view = buildView(
       {
@@ -63,6 +66,7 @@ export async function loadFacts(orderIds: string[]): Promise<OrderFacts[]> {
         riderId: order.riderId,
         restaurant,
         drop,
+        mate,
         position: found ? toKnownPosition(found) : null,
         positionUnavailable: positions === null,
       },
@@ -83,10 +87,17 @@ export async function loadFacts(orderIds: string[]): Promise<OrderFacts[]> {
       rider,
       // We do not store where the rider was when they accepted, so before pickup we allow for
       // the farthest rider dispatch may ask (8 km by default).
-      tripKm: order.status === 'PICKED_UP' ? haversineKm(restaurant, drop) : Math.max(...config.SEARCH_RADIUS_KM),
+      tripKm: order.status === 'PICKED_UP' ? tripAfterPickupKm(restaurant, drop, mate) : Math.max(...config.SEARCH_RADIUS_KM),
     });
     return { orderId: order.id, restaurantId: order.restaurantId, status: order.status, rider, eta: view.eta, delayReason, waitingMin };
   });
+}
+
+/** Restaurant to customer. In a batch, through the stop the rider makes in between. */
+function tripAfterPickupKm(restaurant: Point, drop: Point, mate: BatchMate | null): number {
+  if (!mate || mate.status === 'CANCELLED') return haversineKm(restaurant, drop);
+  // Also when the mate is delivered already: the rider still made that stop on this trip.
+  return routeKm([restaurant, mate.deliveredFirst ? mate.drop : mate.restaurant, drop]);
 }
 
 /** When the order entered its current stage. A READY order starts a new stage when a rider takes it. */

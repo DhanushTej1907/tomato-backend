@@ -39,6 +39,7 @@ export const acceptResponseSchema = z
           customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
           restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
           rider_id: '9e8d7c6b-5a4f-4e3d-8c2b-1a0f9e8d7c6b',
+          batch_id: null,
           payment_status: 'PAID',
           drop: { lat: 12.975, lng: 77.6 },
           created_at: '2026-12-24T10:15:00.000Z',
