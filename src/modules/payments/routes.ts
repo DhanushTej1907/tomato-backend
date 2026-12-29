@@ -3,11 +3,9 @@
 // No JWT: the provider proves who it is with an HMAC signature over the exact bytes it sent.
 // It has no rate limit, so a provider's retry is never refused.
 import type { FastifyInstance } from 'fastify';
-import { errorResponseSchema, AppError } from '../../lib/errors.js';
-import { config } from '../../config.js';
+import { errorResponseSchema } from '../../lib/errors.js';
 import { signatureHeadersSchema, webhookBodySchema, webhookResponseSchema } from './schemas.js';
-import { handlePaymentEvent } from './service.js';
-import { verifySignature } from './signature.js';
+import { receiveWebhook } from './service.js';
 
 export async function paymentRoutes(app: FastifyInstance): Promise<void> {
   // Keep the raw bytes for this plugin only (CLAUDE.md rule 9). The signature covers the
@@ -25,7 +23,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
       config: { rateLimit: 'none' },
       // The schemas below describe the route in /docs, but must not run before the
       // signature check (the body is still raw bytes here). This compiler accepts
-      // everything; the handler verifies, then parses with webhookBodySchema itself.
+      // everything; receiveWebhook() verifies, then parses with webhookBodySchema itself.
       validatorCompiler: () => (data) => ({ value: data }),
       schema: {
         summary: 'Payment provider webhook (signed)',
@@ -49,34 +47,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
     async (request) => {
       const rawBody = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
       const header = request.headers['x-signature'];
-
-      // 1. Verify first. Nothing below runs on bytes we have not authenticated.
-      verifySignature({
-        header: typeof header === 'string' ? header : undefined,
-        rawBody,
-        secret: config.PAYMENT_WEBHOOK_SECRET,
-        nowSeconds: Math.floor(Date.now() / 1000),
-      });
-
-      // 2. Only now parse.
-      let json: unknown;
-      try {
-        json = JSON.parse(rawBody.toString('utf8'));
-      } catch {
-        throw new AppError(400, 'BAD_REQUEST', 'Body is not valid JSON');
-      }
-      const parsed = webhookBodySchema.safeParse(json);
-      if (!parsed.success) {
-        // Same details shape as the global error handler's VALIDATION_ERROR.
-        const details = parsed.error.issues.map((issue) => ({
-          path: ['body', ...issue.path.map(String)].join('.'),
-          message: issue.message,
-        }));
-        throw new AppError(400, 'VALIDATION_ERROR', 'Request validation failed', details);
-      }
-
-      // 3. Record and apply, once per event id.
-      return handlePaymentEvent(parsed.data);
+      return receiveWebhook(typeof header === 'string' ? header : undefined, rawBody);
     },
   );
 }

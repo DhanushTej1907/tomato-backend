@@ -1,8 +1,8 @@
 // Which open orders are late, and why. It uses the same classifyDelay() as support, so ops
 // and customers are always told the same reason.
-import { and, desc, gt, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client.js';
-import { orders } from '../../db/schema.js';
+import { orders, restaurants } from '../../db/schema.js';
 import { loadFacts } from '../support/facts.js';
 import type { DelaysResponse } from './schemas.js';
 
@@ -13,8 +13,11 @@ export async function listDelays(limit: number): Promise<DelaysResponse> {
   const open = await db
     .select({ id: orders.id })
     .from(orders)
+    .innerJoin(restaurants, eq(restaurants.id, orders.restaurantId))
     .where(
       and(
+        // Demos belong to their visitors, and an abandoned one is not a delay.
+        isNull(restaurants.demoSessionId),
         inArray(orders.status, ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP']),
         // Older open orders were abandoned, usually test data. They would fill the list for ever.
         gt(orders.createdAt, sql`now() - interval '24 hours'`),

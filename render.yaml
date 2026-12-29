@@ -33,6 +33,15 @@ services:
         value: info
       - key: EVAL_ENABLED
         value: "true"
+      # Closes that endpoint to strangers: callers must send this value. See DEPLOY.md, step 4.
+      - key: EVAL_KEY
+        sync: false
+      # The website's demo session and demo payment.
+      - key: DEMO_ENABLED
+        value: "true"
+      # Websites that may call the API from a browser. Add the website's address once it exists.
+      - key: CORS_ORIGINS
+        value: http://localhost:5173,http://localhost:4173
       - key: JWT_EXPIRES_IN
         value: 7d
       # Render generates a random 256-bit value once; nobody has to paste or see it.

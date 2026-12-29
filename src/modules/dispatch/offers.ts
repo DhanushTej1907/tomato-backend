@@ -15,6 +15,8 @@ export interface DispatchOrder {
   status: string;
   riderId: string | null;
   hasPendingOffer: boolean;
+  /** The restaurant's demo session, or null for a normal order. */
+  demoSessionId: string | null;
   // Where the rider must go first, and then the customer.
   restaurant: Point;
   drop: Point;
@@ -26,6 +28,7 @@ export async function loadOrderForDispatch(orderId: string): Promise<DispatchOrd
     .select({
       status: orders.status,
       riderId: orders.riderId,
+      demoSessionId: restaurants.demoSessionId,
       restaurant: { lat: restaurants.lat, lng: restaurants.lng },
       drop: { lat: orders.dropLat, lng: orders.dropLng },
       hasPendingOffer: sql<boolean>`EXISTS (SELECT 1 FROM offers WHERE offers.order_id = ${orders.id} AND offers.status = 'PENDING')`,
@@ -42,7 +45,8 @@ export type RankedRider = NearbyRider & { group: RiderGroup };
 
 /**
  * Of the riders Redis found nearby, keeps those who can take this order now: ACTIVE, below
- * capacity, holding no PENDING offer, and not already asked about this order in this round.
+ * capacity, of the same demo session as the order (or both of none), holding no PENDING offer,
+ * and not already asked about this order in this round.
  * They come back best first (rankRiders in scoring.ts). At most two queries, however many riders.
  */
 export async function pickCandidates(
@@ -72,6 +76,8 @@ export async function pickCandidates(
       and(
         inArray(riders.id, ids),
         eq(riders.status, 'ACTIVE'),
+        // Like =, but null equals null: normal riders for normal orders, and each demo by itself.
+        sql`${riders.demoSessionId} IS NOT DISTINCT FROM ${order.demoSessionId}::uuid`,
         sql`${riders.activeLoad} < ${riders.capacity}`,
         notExists(holdsPendingOffer),
         notExists(askedThisRound),
@@ -186,16 +192,36 @@ export async function expireOffer(offerId: string): Promise<ExpireOfferResult> {
   return { kind: 'CLOSED', status: offer.status };
 }
 
+export interface LiveOffer {
+  offerId: string;
+  orderId: string;
+  expiresAt: Date;
+  expiresInMs: number;
+  restaurantName: string;
+  pickup: Point;
+  drop: Point;
+}
+
 /**
  * GET /api/riders/:id/offers. Only offers a rider could still accept: PENDING, inside their
  * time, and for an order that is READY with no rider. The order check means an offer left
  * on a cancelled or assigned order is never shown, whatever happened to it.
  */
-export async function listLiveOffers(riderId: string): Promise<{ offerId: string; orderId: string }[]> {
+export async function listLiveOffers(riderId: string): Promise<LiveOffer[]> {
   return db
-    .select({ offerId: offers.id, orderId: offers.orderId })
+    .select({
+      offerId: offers.id,
+      orderId: offers.orderId,
+      expiresAt: offers.expiresAt,
+      // Counted by the database, whose clock also decides when the offer ends (CLAUDE.md rule 6).
+      expiresInMs: sql<number>`floor(extract(epoch FROM (${offers.expiresAt} - now())) * 1000)::int`,
+      restaurantName: restaurants.name,
+      pickup: { lat: restaurants.lat, lng: restaurants.lng },
+      drop: { lat: orders.dropLat, lng: orders.dropLng },
+    })
     .from(offers)
     .innerJoin(orders, eq(orders.id, offers.orderId))
+    .innerJoin(restaurants, eq(restaurants.id, orders.restaurantId))
     .where(
       and(
         eq(offers.riderId, riderId),
@@ -240,6 +266,8 @@ export interface WaitingFilter {
   limit?: number;
   /** Only orders whose restaurant is at most radiusKm from this point. Left out: orders anywhere. */
   near?: Point & { radiusKm: number };
+  /** Only orders this rider may get: of the same demo session, or both of none (like pickCandidates). */
+  forRiderId?: string;
 }
 
 /**
@@ -249,7 +277,7 @@ export interface WaitingFilter {
  *
  * The distance is checked before the limit, so far orders never use up places.
  */
-export async function ordersNeedingSearch({ limit = 1_000, near }: WaitingFilter = {}): Promise<
+export async function ordersNeedingSearch({ limit = 1_000, near, forRiderId }: WaitingFilter = {}): Promise<
   { orderId: string; nextRound: number }[]
 > {
   const rows = await db
@@ -266,6 +294,9 @@ export async function ordersNeedingSearch({ limit = 1_000, near }: WaitingFilter
         sql`NOT EXISTS (SELECT 1 FROM offers WHERE offers.order_id = ${orders.id} AND offers.status = 'PENDING')`,
         // and() skips undefined, so without `near` there is no distance condition.
         near ? sql`${restaurantKmFrom(near)} <= ${near.radiusKm}::float8` : undefined,
+        forRiderId
+          ? sql`${restaurants.demoSessionId} IS NOT DISTINCT FROM (SELECT riders.demo_session_id FROM riders WHERE riders.id = ${forRiderId})`
+          : undefined,
       ),
     )
     .orderBy(orders.readyAt)

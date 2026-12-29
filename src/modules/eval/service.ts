@@ -1,4 +1,4 @@
-// Creates test actors in bulk for the graders. Each actor is a new user with no password
+// Creates test actors in bulk for automated tests. Each actor is a new user with no password
 // (they use the returned token instead), so this endpoint never gives access to anyone
 // who already exists, and it never creates an admin.
 import { randomUUID } from 'node:crypto';

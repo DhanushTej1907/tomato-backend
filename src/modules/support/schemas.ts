@@ -25,7 +25,7 @@ export const askResponseSchema = z
     answered_by: z.enum(['ai', 'template']),
     template_reason: templateReasonSchema.nullable().meta({
       description:
-        'Why the template answered. NO_API_KEY; DAILY_LIMIT: the server used its AI requests for today; ' +
+        'Why the template answered. NO_API_KEY; DAILY_LIMIT: today\'s AI requests are used up, or the part of them for demos; ' +
         'AI_ERROR: the AI failed or was too slow, or its use could not be counted; GUARD_REJECTED: the AI stated a fact itself.',
     }),
     order_id: z.uuid(),

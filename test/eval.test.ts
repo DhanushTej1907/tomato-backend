@@ -1,6 +1,7 @@
 import { inArray } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp, type App } from '../src/app.js';
+import { parseEnv } from '../src/config.js';
 import { closeDb, db } from '../src/db/client.js';
 import { restaurants, riders } from '../src/db/schema.js';
 import { haversineKm } from '../src/lib/geo.js';
@@ -9,6 +10,7 @@ import { closeRedis, redis } from '../src/redis.js';
 import { bearer } from './support/auth.js';
 import { resetDb } from './support/db.js';
 import { resetRedis } from './support/redis.js';
+import { testEnv } from './support/test-env.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const NEAR = { lat: 12.9716, lng: 77.5946 };
@@ -178,5 +180,44 @@ describe('POST /api/eval/actors when EVAL_ENABLED is not true', () => {
     const spec = (await disabledApp.inject({ method: 'GET', url: '/docs/json' })).json();
 
     expect(spec.paths['/api/eval/actors']).toBeUndefined();
+  });
+});
+
+describe('POST /api/eval/actors with an EVAL_KEY', () => {
+  const evalKey = 'made-up-eval-key-for-tests';
+  let locked: App;
+  beforeAll(async () => {
+    locked = await buildApp({ evalEnabled: true, evalKey });
+  });
+  afterAll(() => locked.close());
+  const create = (headers: Record<string, string>, payload: object = { customers: 1 }) =>
+    locked.inject({ method: 'POST', url: '/api/eval/actors', headers, payload });
+
+  it('works with the right key', async () => {
+    const res = await create({ 'x-eval-key': evalKey });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().customers).toHaveLength(1);
+  });
+
+  it('answers 401 without it or with a wrong one, before looking at the body, and creates nothing', async () => {
+    const wrong = [{}, { 'x-eval-key': '' }, { 'x-eval-key': evalKey.slice(0, -1) }, { 'x-eval-key': `${evalKey}x` }, { 'x-eval-key': evalKey.toUpperCase() }];
+    for (const headers of wrong) {
+      for (const payload of [{ restaurants: 1 }, { restaurants: 'many' }]) {
+        const res = await create(headers as Record<string, string>, payload);
+        expect(res.statusCode).toBe(401);
+        expect(res.json().error.code).toBe('UNAUTHORIZED');
+        expect(res.body).not.toContain(evalKey);
+      }
+    }
+    expect(await db.select().from(restaurants)).toEqual([]);
+  });
+
+  it('refuses a key that is short or has spaces at startup, without printing it', () => {
+    for (const bad of ['short', 'has a space in the middle']) {
+      const parse = () => parseEnv({ ...testEnv, EVAL_KEY: bad });
+      expect(parse).toThrow(/EVAL_KEY: must be 16/);
+      expect(parse).toThrow(expect.objectContaining({ message: expect.not.stringContaining(bad) }));
+    }
+    expect(parseEnv({ ...testEnv, EVAL_KEY: '' }).EVAL_KEY).toBeUndefined();
   });
 });

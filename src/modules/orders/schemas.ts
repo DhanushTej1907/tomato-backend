@@ -21,7 +21,7 @@ const itemSchema = z.object({
   price: z.number().min(0).max(10_000).default(DEFAULT_ITEM.price),
 });
 
-const pointSchema = z.object({
+export const pointSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
 });
@@ -125,6 +125,50 @@ export const orderResponseSchema = z
   });
 
 export type OrderResponse = z.infer<typeof orderResponseSchema>;
+
+// GET /api/orders. The query is all text: "READY,PICKED_UP" and "50".
+export const listOrdersQuerySchema = z.object({
+  status: z
+    .string()
+    .transform((text) => text.split(',').map((part) => part.trim()))
+    .pipe(z.array(z.enum(orderStatus.enumValues)))
+    .optional()
+    .meta({ description: 'Only these statuses, separated by commas, e.g. READY,PICKED_UP. Left out: all.' }),
+  limit: z.coerce.number().int().min(1).max(100).default(50),
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0).meta({ description: 'How many orders to skip: 50 gives the second page of 50' }),
+});
+export type ListOrdersQuery = z.infer<typeof listOrdersQuerySchema>;
+
+const listedOrderSchema = orderResponseSchema.extend({
+  restaurant_name: z.string(),
+  // Where the rider collects the order.
+  pickup: pointSchema,
+});
+
+export const listOrdersResponseSchema = z.object({ orders: z.array(listedOrderSchema) }).meta({
+  examples: [
+    {
+      orders: [
+        {
+          id: '5d6e7f80-1a2b-4c3d-8e9f-0a1b2c3d4e5f',
+          status: 'ACCEPTED',
+          total: 281,
+          items: [{ name: 'Masala Dosa', qty: 2, price: 120.5 }, { name: 'Filter Coffee', qty: 1, price: 40 }],
+          customer_id: '3b4c2e9a-1f2d-4c5b-9a7e-2d1f0c3b4a5e',
+          restaurant_id: '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+          rider_id: null,
+          batch_id: null,
+          payment_status: 'PAID',
+          drop: { lat: 12.975, lng: 77.6 },
+          created_at: '2026-12-29T10:15:00.000Z',
+          restaurant_name: 'Test Kitchen',
+          pickup: { lat: 12.9756, lng: 77.6066 },
+        },
+      ],
+    },
+  ],
+});
+export type ListOrdersResponse = z.infer<typeof listOrdersResponseSchema>;
 
 // GET /api/orders/:id only: the order plus its live part. rider_id stays on a delivered
 // order as history; `rider` is the live view and is null once the rider no longer carries it.

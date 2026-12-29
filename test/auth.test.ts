@@ -68,7 +68,7 @@ describe('POST /api/auth/login', () => {
       expect(claims.rider_id).toBe(role === 'rider' ? body.user.rider_id : null);
       expect(claims.restaurant_id).toBe(role === 'restaurant' ? body.user.restaurant_id : null);
       expect(claims.read_only).toBe(role === 'admin');
-      // Expires in 7 days by default: long enough for any grading session.
+      // Expires in 7 days by default: long enough for a week of testing.
       expect((claims.exp as number) - (claims.iat as number)).toBe(7 * 24 * 3600);
     }
   });

@@ -1,7 +1,7 @@
 // Creating and reading orders. Money is integer paise in here and rupees only in
 // formatOrder(), the one place that builds the JSON clients see.
 import { createHash } from 'node:crypto';
-import { and, eq, gt, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { db } from '../../db/client.js';
 import { lockOrder } from '../../db/locks.js';
 import { offers, orderEvents, orders, restaurants, riders } from '../../db/schema.js';
@@ -11,7 +11,13 @@ import { randomPointNear, type Point } from '../../lib/geo.js';
 import { assertCanWrite } from '../auth/guards.js';
 import type { AuthUser } from '../auth/tokens.js';
 import { onCapacityFreed, onOrderCancelled, onOrderReady } from '../dispatch/hooks.js';
-import { DEFAULT_DROP_KM, type CreateOrderBody, type OrderResponse } from './schemas.js';
+import {
+  DEFAULT_DROP_KM,
+  type CreateOrderBody,
+  type ListOrdersQuery,
+  type ListOrdersResponse,
+  type OrderResponse,
+} from './schemas.js';
 import { findTransition, transitionOrder, type OrderStatus } from './transitions.js';
 
 export type OrderRow = typeof orders.$inferSelect;
@@ -169,6 +175,46 @@ export function assertCanViewOrder(user: AuthUser, order: OrderRow): void {
   if (!canViewOrder(user, order)) {
     throw new AppError(403, 'FORBIDDEN', 'Not yours: you cannot see this order');
   }
+}
+
+/**
+ * canViewOrder() as a WHERE condition: the orders this user may see. The one difference:
+ * an admin's list leaves out demo orders. The admin login in the README is public, so
+ * visitors would otherwise see each other's demos there.
+ */
+function visibleTo(user: AuthUser): SQL {
+  switch (user.role) {
+    case 'admin':
+      return isNull(restaurants.demoSessionId);
+    case 'customer':
+      return eq(orders.customerId, user.userId);
+    // A token without a restaurant or rider id sees nothing (id = NULL is never true).
+    case 'restaurant':
+      return sql`${orders.restaurantId} = ${user.restaurantId}::uuid`;
+    case 'rider':
+      return sql`${orders.riderId} = ${user.riderId}::uuid`;
+  }
+}
+
+/** GET /api/orders: the user's own orders (for an admin all except demos), newest first. */
+export async function listOrders(user: AuthUser, query: ListOrdersQuery): Promise<ListOrdersResponse> {
+  const rows = await db
+    .select({ order: orders, restaurant: { name: restaurants.name, lat: restaurants.lat, lng: restaurants.lng } })
+    .from(orders)
+    .innerJoin(restaurants, eq(restaurants.id, orders.restaurantId))
+    // and() skips undefined conditions.
+    .where(and(visibleTo(user), query.status ? inArray(orders.status, query.status) : undefined))
+    // The id makes the order of two orders created at the same moment fixed, so pages do not overlap.
+    .orderBy(desc(orders.createdAt), desc(orders.id))
+    .limit(query.limit)
+    .offset(query.offset);
+  return {
+    orders: rows.map(({ order, restaurant }) => ({
+      ...formatOrder(order),
+      restaurant_name: restaurant.name,
+      pickup: { lat: restaurant.lat, lng: restaurant.lng },
+    })),
+  };
 }
 
 /** Thrown inside the transaction when our guarded UPDATE matched nothing (status changed, or a rider was assigned); rolls it all back. */

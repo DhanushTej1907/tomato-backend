@@ -54,6 +54,10 @@ const id = () => uuid('id').primaryKey().defaultRandom();
 // timestamptz stores an exact moment; the database clock fills it in (CLAUDE.md rule 6).
 const createdAt = () => timestamp('created_at', { withTimezone: true }).notNull().defaultNow();
 const moment = (name: string) => timestamp(name, { withTimezone: true });
+// Set only on the restaurant and the rider of one visitor's demo (src/modules/demo). Dispatch
+// offers an order only to a rider with the same value, null included, so demos and normal
+// orders never mix.
+const demoSessionId = () => uuid('demo_session_id');
 
 // ---------- tables ----------
 
@@ -78,6 +82,7 @@ export const restaurants = pgTable('restaurants', {
   lat: doublePrecision('lat').notNull(),
   lng: doublePrecision('lng').notNull(),
   avgPrepMin: integer('avg_prep_min').notNull().default(15),
+  demoSessionId: demoSessionId(),
   createdAt: createdAt(),
 });
 
@@ -94,6 +99,7 @@ export const riders = pgTable(
     // transactions change it, each by exactly one.
     activeLoad: integer('active_load').notNull().default(0),
     status: riderStatus('status').notNull().default('ACTIVE'),
+    demoSessionId: demoSessionId(),
     createdAt: createdAt(),
   },
   (t) => [

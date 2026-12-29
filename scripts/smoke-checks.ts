@@ -1,9 +1,9 @@
 // A short end-to-end check of a running server, local or live. Used by scripts/smoke.ts
 // (the command line) and by test/smoke.test.ts (so the checks keep matching the API).
 //
-// It needs no secrets and does not import config.ts: it only knows the base URL, so it
-// can check any deployment from any PC. It does write a few rows (one actor of each kind
-// and one order), the same kind of data the graders create.
+// It does not import config.ts: it only knows the base URL and, if the server asks for one, the
+// eval key, so it can check any deployment from any PC. It does write a few rows (one actor of each kind
+// and one order), like any other test run.
 import { randomUUID } from 'node:crypto';
 
 export interface CheckResult {
@@ -65,8 +65,9 @@ function unexpected(reply: Reply): string {
 /**
  * Runs every check in order and returns one result per check. A check whose input is
  * missing because an earlier check failed is reported as failed with "skipped".
+ * `evalKey` is the server's EVAL_KEY, if it has one. It is sent and never printed.
  */
-export async function runSmokeChecks(baseUrl: string): Promise<CheckResult[]> {
+export async function runSmokeChecks(baseUrl: string, evalKey?: string): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
 
   // Runs one check. `fn` returns a detail string on success, throws an Error on failure.
@@ -138,9 +139,11 @@ export async function runSmokeChecks(baseUrl: string): Promise<CheckResult[]> {
   let rider: { id: string; token: string } | undefined;
   await check('POST /api/eval/actors', async () => {
     const reply = await call(baseUrl, 'POST', '/api/eval/actors', {
+      headers: evalKey ? { 'x-eval-key': evalKey } : {},
       body: { riders: 1, restaurants: 1, customers: 1, near: { lat: 12.97, lng: 77.59 }, rider_capacity: 2 },
     });
     if (reply.status === 404) throw new Error('404: the eval endpoint is off. Set EVAL_ENABLED=true on the server');
+    if (reply.status === 401) throw new Error('401: EVAL_KEY in your .env is not the one the server has');
     const { riders, restaurants, customers } = reply.body ?? {};
     if (reply.status !== 200 || !riders?.[0]?.token || !restaurants?.[0]?.id || !customers?.[0]?.token) {
       throw new Error(unexpected(reply));

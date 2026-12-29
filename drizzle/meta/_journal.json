@@ -15,6 +15,13 @@
       "when": 1798017234409,
       "tag": "0001_users_read_only",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798546051129,
+      "tag": "0002_demo_session",
+      "breakpoints": true
     }
   ]
 }

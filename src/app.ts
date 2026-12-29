@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Writable } from 'node:stream';
 import Fastify, { type FastifyRequest } from 'fastify';
+import fastifyCors from '@fastify/cors';
 import fastifyJwt from '@fastify/jwt';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
@@ -20,9 +21,12 @@ import { registerRateLimit, type RateLimits } from './lib/rate-limit.js';
 import { adminRoutes } from './modules/admin/routes.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { formatUser } from './modules/auth/tokens.js';
+import { demoRoutes } from './modules/demo/routes.js';
+import type { DemoSettings } from './modules/demo/service.js';
 import { evalRoutes } from './modules/eval/routes.js';
 import { orderRoutes } from './modules/orders/routes.js';
 import { paymentRoutes } from './modules/payments/routes.js';
+import { restaurantRoutes } from './modules/restaurants/routes.js';
 import { riderRoutes } from './modules/riders/routes.js';
 import { geminiChat } from './modules/support/llm.js';
 import { supportRoutes } from './modules/support/routes.js';
@@ -37,6 +41,12 @@ export function maskTokenInUrl(url: string): string {
 export interface BuildAppOptions {
   /** Whether POST /api/eval/actors exists. Defaults to EVAL_ENABLED; tests can override it. */
   evalEnabled?: boolean;
+  /** Tests only: the X-Eval-Key that endpoint asks for. Defaults to EVAL_KEY; null: none. */
+  evalKey?: string | null;
+  /** Whether the demo routes exist. Defaults to DEMO_ENABLED; tests can override it. */
+  demoEnabled?: boolean;
+  /** Tests only: small demo limits. */
+  demo?: Partial<DemoSettings>;
   /** Tests only: write log lines here, at level info, to check what reaches the logs. */
   logStream?: Writable;
   /** Tests only: small limits, so a test need not send hundreds of requests. */
@@ -49,6 +59,9 @@ export interface BuildAppOptions {
 
 export async function buildApp({
   evalEnabled = config.EVAL_ENABLED,
+  evalKey = config.EVAL_KEY ?? null,
+  demoEnabled = config.DEMO_ENABLED,
+  demo = {},
   logStream,
   rateLimits = {},
   behindRender = config.RENDER,
@@ -85,6 +98,19 @@ export async function buildApp({
 
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);
+  });
+
+  // CORS: which websites' pages may read our answers. The browser enforces it, so it protects
+  // nothing by itself (curl ignores it); tokens do that. Requests without an Origin header are
+  // not affected. No cookies are used, so `credentials` stays off.
+  // Before the rate limiter: a page can then read a 429 too, and the browser's own OPTIONS
+  // questions ("may I send this?") are answered here and use up nobody's limit.
+  await app.register(fastifyCors, {
+    origin: config.CORS_ORIGINS,
+    methods: ['GET', 'POST'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
+    exposedHeaders: ['Retry-After', 'X-Request-Id', 'Idempotent-Replayed'],
+    maxAge: 600, // the browser remembers the answer for 10 minutes and asks less often
   });
 
   // JWTs signed and checked with JWT_SECRET (HMAC-SHA256). Only HS256 is accepted, so a
@@ -159,6 +185,7 @@ export async function buildApp({
   await app.register(orderRoutes, { prefix: '/api/orders' });
   // GET /api/orders/:id/track. Its own plugin: it keeps long-lived streams and closes them on shutdown.
   await app.register(trackingRoutes, { prefix: '/api/orders' });
+  await app.register(restaurantRoutes, { prefix: '/api/restaurants' });
   await app.register(riderRoutes, { prefix: '/api/riders' });
   // Its own plugin scope: it reads raw bytes instead of JSON, and only it does.
   await app.register(paymentRoutes, { prefix: '/api/payments' });
@@ -168,12 +195,23 @@ export async function buildApp({
     startChat: config.GEMINI_API_KEY ? geminiChat({ apiKey: config.GEMINI_API_KEY, model: config.GEMINI_MODEL }) : null,
     model: config.GEMINI_MODEL,
     maxRequestsPerDay: config.GEMINI_DAILY_REQUESTS,
+    maxDemoRequestsPerDay: config.DEMO_AI_DAILY_REQUESTS,
     timeoutMs: 10_000,
     ...support,
   });
   await app.register(adminRoutes, { prefix: '/api/admin' });
   if (evalEnabled) {
-    await app.register(evalRoutes, { prefix: '/api/eval' });
+    await app.register(evalRoutes, { prefix: '/api/eval', evalKey });
+  }
+  if (demoEnabled) {
+    await app.register(demoRoutes, {
+      prefix: '/api/demo',
+      behindRender,
+      sessionMinutes: config.DEMO_SESSION_MINUTES,
+      sessionsPerDay: config.DEMO_SESSIONS_PER_DAY,
+      sessionsPerIpHour: config.DEMO_SESSIONS_PER_IP_HOUR,
+      ...demo,
+    });
   }
 
   return app;

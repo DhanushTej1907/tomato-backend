@@ -20,8 +20,8 @@ const RECONNECT_MS = 3_000;
 /**
  * Sends the status line and headers, then the reconnect hint. `existing` are the headers
  * already set on the Fastify reply: after reply.hijack() Fastify sends none of them itself,
- * so they are copied here (x-request-id from app.ts, and CORS headers if a CORS plugin is
- * ever added; such plugins set them in onRequest, before the handler runs).
+ * so they are copied here: x-request-id, and the CORS headers a page on another address needs
+ * (both are set in onRequest hooks in app.ts, before the handler runs).
  */
 export function startSse(res: ServerResponse, existing: Record<string, string | number | string[] | undefined>): void {
   for (const [name, value] of Object.entries(existing)) {

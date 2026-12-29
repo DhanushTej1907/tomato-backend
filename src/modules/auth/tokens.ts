@@ -13,6 +13,7 @@ export interface TokenClaims {
   rider_id: string | null; // set for riders, so /api/riders/:id can be checked without a query
   restaurant_id: string | null; // set for restaurant owners
   read_only: boolean; // true for the public admin login
+  demo?: true; // only in tokens of a website demo (src/modules/demo)
 }
 
 /** What route code reads as `request.user`: the same facts in camelCase. */
@@ -22,6 +23,8 @@ export interface AuthUser {
   riderId: string | null;
   restaurantId: string | null;
   readOnly: boolean;
+  /** From a website demo: gets a smaller share of the day's AI requests. */
+  demo?: boolean;
 }
 
 // Tells @fastify/jwt the shape of our payload and user, so request.user is typed.
@@ -53,5 +56,6 @@ export function formatUser(claims: TokenClaims): AuthUser {
     riderId: claims.rider_id ?? null,
     restaurantId: claims.restaurant_id ?? null,
     readOnly: claims.read_only === true,
+    demo: claims.demo === true,
   };
 }

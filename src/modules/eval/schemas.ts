@@ -1,9 +1,9 @@
 // POST /api/eval/actors, with exactly the field names the brief gives (docs/BRIEF.md,
-// "Test hooks"). The graders' tests depend on these names, so do not rename them.
+// "Test hooks"). Automated tests depend on these names, so do not rename them.
 import { z } from 'zod';
 import { latitudeSchema, longitudeSchema } from '../riders/schemas.js';
 
-// Caps per call, so one request cannot fill the database. The graders' run needs about
+// Caps per call, so one request cannot fill the database. A full load test needs about
 // 100 riders and a few restaurants and customers.
 export const EVAL_MAX = { riders: 500, restaurants: 200, customers: 500 } as const;
 
@@ -26,6 +26,10 @@ export const createActorsBodySchema = z
       { riders: 3, restaurants: 1, customers: 2, near: { lat: 12.9716, lng: 77.5946 }, rider_capacity: 2 },
     ],
   });
+
+export const createActorsHeadersSchema = z
+  .object({ 'x-eval-key': z.string().optional().meta({ description: "The server's EVAL_KEY, if it has one" }) })
+  .loose();
 
 export type CreateActorsInput = z.infer<typeof createActorsBodySchema>;
 

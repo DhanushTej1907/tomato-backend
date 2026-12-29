@@ -43,3 +43,20 @@ it('says the seed has not run when the README login is missing', async () => {
   expect(login).toMatchObject({ ok: false });
   expect(login?.detail).toContain('the seed has not run');
 });
+
+it('sends the eval key to a server that asks for one, and never shows it', async () => {
+  const evalKey = 'made-up-eval-key-for-tests';
+  const locked = await buildApp({ evalEnabled: true, evalKey });
+  try {
+    const url = await locked.listen({ host: '127.0.0.1', port: 0 });
+    const actors = async (key?: string) => {
+      const results = await runSmokeChecks(url, key);
+      expect(JSON.stringify(results)).not.toContain(evalKey);
+      return results.find((result) => result.name === 'POST /api/eval/actors')!;
+    };
+    expect((await actors(evalKey)).ok).toBe(true);
+    expect(await actors()).toMatchObject({ ok: false, detail: expect.stringContaining('EVAL_KEY') });
+  } finally {
+    await locked.close();
+  }
+});

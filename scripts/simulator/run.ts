@@ -32,6 +32,8 @@ export interface SimulationOptions {
   pingEveryMs: number;
   pollEveryMs: number;
   webhookSecret: string;
+  /** The server's EVAL_KEY, if it has one. */
+  evalKey?: string | undefined;
 }
 
 export interface Signals {
@@ -42,7 +44,7 @@ export interface Signals {
 }
 
 export interface SimulationResult {
-  options: Omit<SimulationOptions, 'webhookSecret'>;
+  options: Omit<SimulationOptions, 'webhookSecret' | 'evalKey'>;
   endedBecause: 'all orders delivered' | 'no order left that could be delivered' | 'time limit' | 'interrupted';
   /** Why orders could not be delivered: "payment webhook: 400 INVALID_SIGNATURE" -> how many. */
   stuck: Map<string, number>;
@@ -75,7 +77,8 @@ export async function runSimulation(
   signals: Signals,
   log: (line: string) => void = () => {},
 ): Promise<SimulationResult> {
-  const { baseUrl, orders, webhookSecret, ...rest } = options;
+  // Both secrets are taken out here, so the result and the report never hold them.
+  const { baseUrl, orders, webhookSecret, evalKey: _evalKey, ...rest } = options;
   const api = createApi(baseUrl);
 
   // A free Render server that sleeps needs up to a minute to wake up.
@@ -260,10 +263,12 @@ export async function runSimulation(
 
 async function createActors(api: Api, options: SimulationOptions, near: Point): Promise<Actors> {
   const reply = await api.call('create actors', 'POST', '/api/eval/actors', {
+    headers: options.evalKey ? { 'x-eval-key': options.evalKey } : {},
     body: { riders: options.riders, restaurants: RESTAURANTS, customers: options.customers, near, rider_capacity: RIDER_CAPACITY },
     timeoutMs: 30_000,
   });
   if (reply.status === 404) throw new Error('POST /api/eval/actors answered 404: start the server with EVAL_ENABLED=true');
+  if (reply.status === 401) throw new Error('POST /api/eval/actors answered 401: EVAL_KEY in .env is not the one the server has');
   if (!succeeded(reply)) throw new Error(`POST /api/eval/actors failed: ${reply.status} ${reply.code}`);
   return reply.body;
 }

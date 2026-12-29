@@ -1,10 +1,48 @@
-// Processing a verified payment event. Runs only after the signature check in routes.ts.
+// Receiving a payment event: check the signature, parse, then record and apply it once.
 import { and, eq } from 'drizzle-orm';
+import { config } from '../../config.js';
 import { db } from '../../db/client.js';
 import { orders, paymentEvents } from '../../db/schema.js';
 import { announceOrder } from '../../events.js';
+import { AppError } from '../../lib/errors.js';
 import { applySuccessfulPayment } from './policy.js';
-import type { WebhookBody, WebhookResponse } from './schemas.js';
+import { webhookBodySchema, type WebhookBody, type WebhookResponse } from './schemas.js';
+import { verifySignature } from './signature.js';
+
+/**
+ * Everything that happens to a payment event, from its raw bytes on. Two callers: the webhook
+ * route, and the website's demo payment (src/modules/demo), which signs an event on the server
+ * and hands it in here. So a demo payment passes exactly the same checks as a real one.
+ */
+export async function receiveWebhook(header: string | undefined, rawBody: Buffer): Promise<WebhookResponse> {
+  // 1. Verify first. Nothing below runs on bytes we have not authenticated.
+  verifySignature({
+    header,
+    rawBody,
+    secret: config.PAYMENT_WEBHOOK_SECRET,
+    nowSeconds: Math.floor(Date.now() / 1000),
+  });
+
+  // 2. Only now parse.
+  let json: unknown;
+  try {
+    json = JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    throw new AppError(400, 'BAD_REQUEST', 'Body is not valid JSON');
+  }
+  const parsed = webhookBodySchema.safeParse(json);
+  if (!parsed.success) {
+    // Same details shape as the global error handler's VALIDATION_ERROR.
+    const details = parsed.error.issues.map((issue) => ({
+      path: ['body', ...issue.path.map(String)].join('.'),
+      message: issue.message,
+    }));
+    throw new AppError(400, 'VALIDATION_ERROR', 'Request validation failed', details);
+  }
+
+  // 3. Record and apply, once per event id.
+  return handlePaymentEvent(parsed.data);
+}
 
 /**
  * Records the event and applies it, all in one transaction. Each event id has effect once:

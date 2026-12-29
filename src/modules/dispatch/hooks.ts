@@ -90,7 +90,7 @@ export async function searchWaitingOrders(riderId: string, limit: number): Promi
       return 0;
     }
     const radiusKm = Math.max(...config.SEARCH_RADIUS_KM);
-    const waiting = await ordersNeedingSearch({ limit, near: { lat: position.lat, lng: position.lng, radiusKm } });
+    const waiting = await ordersNeedingSearch({ limit, near: { lat: position.lat, lng: position.lng, radiusKm }, forRiderId: riderId });
     for (const { orderId, nextRound } of waiting) {
       const data = currentSearchData(orderId) ?? { orderId, round: nextRound, attempt: 0 };
       await requestSearch(data);

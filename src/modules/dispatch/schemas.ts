@@ -1,10 +1,35 @@
-// Response shapes for a rider's offers. GET /api/riders/:id/offers is exactly as the brief gives it.
+// Response shapes for a rider's offers. GET /api/riders/:id/offers is exactly as the brief gives it,
+// unless the caller asks for more with ?details=true.
 import { z } from 'zod';
-import { orderResponseSchema } from '../orders/schemas.js';
+import { orderResponseSchema, pointSchema } from '../orders/schemas.js';
+
+// Only the exact text "true": z.coerce.boolean() would read "false" as true.
+export const offersQuerySchema = z.object({
+  details: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true')
+    .meta({ description: 'true adds the time left, the restaurant and both stops to each offer' }),
+});
 
 export const offersResponseSchema = z
   .object({
-    offers: z.array(z.object({ offer_id: z.uuid(), order_id: z.uuid() })),
+    offers: z.array(
+      z.object({
+        offer_id: z.uuid(),
+        order_id: z.uuid(),
+        // The rest only with ?details=true.
+        expires_at: z.string().optional(),
+        expires_in_ms: z
+          .number()
+          .int()
+          .optional()
+          .meta({ description: "Time left by the database's clock. Count down from this, not from expires_at: the device's clock may be wrong." }),
+        restaurant_name: z.string().optional(),
+        pickup: pointSchema.optional(),
+        drop: pointSchema.optional(),
+      }),
+    ),
   })
   .meta({
     examples: [

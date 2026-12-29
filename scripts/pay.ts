@@ -1,5 +1,5 @@
 // A mock payment provider: signs a webhook event for an order and sends it, the way the
-// real provider (and the graders) would.
+// real provider would.
 //
 //   npm run pay -- <order_id> <amount_rupees> [--event-id evt_x] [--url http://localhost:3000] [--type payment.succeeded]
 //

@@ -5,6 +5,19 @@ import { z } from 'zod';
 // Env values are always strings. z.coerce.number() turns "3000" into 3000.
 const positiveInt = z.coerce.number().int().positive();
 
+// Only the exact text "true" turns a switch on. z.coerce.boolean() would be wrong here: it
+// treats any non-empty string as true, so EVAL_ENABLED=false would enable the endpoint.
+const offByDefault = z
+  .enum(['true', 'false'])
+  .default('false')
+  .transform((value) => value === 'true');
+
+// An origin is scheme + host + port, exactly as a browser sends it in the Origin header. A
+// path or a final "/" would never match, so it is refused at startup instead of failing
+// silently in the browser. "*" (every website) is refused too.
+const isWebOrigin = (text: string) =>
+  /^https?:\/\//.test(text) && URL.canParse(text) && new URL(text).origin === text;
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: positiveInt.default(3000),
@@ -18,19 +31,42 @@ const envSchema = z.object({
   TEST_REDIS_URL: z.url().optional(),
 
   JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
-  // How long a token stays valid, e.g. "7d" or "12h". Long enough to outlast a grading run.
+  // How long a token stays valid, e.g. "7d" or "12h". Long enough for a week of testing.
   JWT_EXPIRES_IN: z
     .string()
     .regex(/^\d+[smhd]$/, 'must look like 7d, 12h, 30m or 90s')
     .default('7d'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1),
 
-  // Only the exact text "true" turns this on. z.coerce.boolean() would be wrong here:
-  // it treats any non-empty string as true, so EVAL_ENABLED=false would enable the endpoint.
-  EVAL_ENABLED: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((value) => value === 'true'),
+  // Turns on POST /api/eval/actors, which creates test actors and gives out their tokens.
+  EVAL_ENABLED: offByDefault,
+  // When set, that endpoint needs the same value in the X-Eval-Key header. Empty: open to
+  // anyone, for local use. Only characters that may stand in a header, and long enough not to
+  // be guessed.
+  EVAL_KEY: z
+    .string()
+    .regex(/^[\x21-\x7e]{16,200}$/, 'must be 16 to 200 characters, without spaces')
+    .optional(),
+
+  // The website's demo (src/modules/demo): POST /api/demo/session and /pay. Off: both are 404.
+  DEMO_ENABLED: offByDefault,
+  // How long a demo's tokens work.
+  DEMO_SESSION_MINUTES: positiveInt.max(24 * 60).default(30),
+  // New demos per 24 hours for the whole server, and per hour from one IP address.
+  DEMO_SESSIONS_PER_DAY: positiveInt.default(40),
+  DEMO_SESSIONS_PER_IP_HOUR: positiveInt.default(5),
+  // The part of GEMINI_DAILY_REQUESTS that all demos together may use.
+  DEMO_AI_DAILY_REQUESTS: z.coerce.number().int().min(0).default(80),
+
+  // The websites whose pages may read our answers in a browser (CORS), separated by commas.
+  // The default is Vite's two local addresses: `npm run dev` and `npm run preview`.
+  CORS_ORIGINS: z
+    .string()
+    .default('http://localhost:5173,http://localhost:4173')
+    .transform((text) => text.split(',').map((part) => part.trim()))
+    .refine((origins) => origins.every(isWebOrigin), {
+      message: 'must be addresses like https://my-site.example, separated by commas, with no path and no / at the end',
+    }),
 
   GEMINI_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),

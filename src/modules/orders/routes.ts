@@ -10,11 +10,13 @@ import {
   changeStatusBodySchema,
   createOrderBodySchema,
   createOrderHeadersSchema,
+  listOrdersQuerySchema,
+  listOrdersResponseSchema,
   orderDetailsResponseSchema,
   orderIdParamsSchema,
   orderResponseSchema,
 } from './schemas.js';
-import { assertCanViewOrder, changeOrderStatus, createOrder, formatOrder, getOrder } from './service.js';
+import { assertCanViewOrder, changeOrderStatus, createOrder, formatOrder, getOrder, listOrders } from './service.js';
 import { transitionsAsMarkdown } from './transitions.js';
 import { liveViewForOrder } from '../tracking/view.js';
 
@@ -58,6 +60,30 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
       // 201 both times: a retry gets the same answer the first request got.
       return reply.status(201).send(formatOrder(order));
     },
+  );
+
+  app.get(
+    '',
+    {
+      onRequest: authenticate,
+      schema: {
+        summary: 'List your orders (extra)',
+        description:
+          "The token decides what you see: a customer's own orders, a restaurant's orders, the orders assigned to a " +
+          'rider, or every order except demos for an admin. Newest first. For the next page, add `limit` to `offset`; a page with ' +
+          'fewer than `limit` orders is the last one.',
+        tags: ['orders'],
+        security: [{ bearerAuth: [] }],
+        querystring: listOrdersQuerySchema,
+        response: {
+          200: listOrdersResponseSchema,
+          400: errorResponseSchema,
+          401: errorResponseSchema,
+          429: rateLimitedResponseSchema,
+        },
+      },
+    },
+    async (request) => listOrders(request.user, request.query),
   );
 
   app.get(

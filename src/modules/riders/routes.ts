@@ -5,7 +5,7 @@ import { AppError, errorResponseSchema, rateLimitedResponseSchema } from '../../
 import { assertOwnRider, requireRole } from '../auth/guards.js';
 import { acceptOffer, declineOffer } from '../dispatch/accept.js';
 import { listLiveOffers } from '../dispatch/offers.js';
-import { acceptResponseSchema, declineResponseSchema, offersResponseSchema } from '../dispatch/schemas.js';
+import { acceptResponseSchema, declineResponseSchema, offersQuerySchema, offersResponseSchema } from '../dispatch/schemas.js';
 import { formatOrder } from '../orders/service.js';
 import { recordPing } from './location.js';
 import {
@@ -73,10 +73,12 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
         description:
           'Rider only, and only for the rider id in the token. Lists offers this rider can still accept: ' +
           'pending, inside their 30 s, for an order that is READY and has no rider yet. ' +
-          'A rider holds at most one offer at a time. Riders must keep pinging their location to get offers.',
+          'A rider holds at most one offer at a time. Riders must keep pinging their location to get offers. ' +
+          'With `details=true` each offer also has its time left, the restaurant and both stops.',
         tags: ['riders'],
         security: [{ bearerAuth: [] }],
         params: riderIdParamsSchema,
+        querystring: offersQuerySchema,
         response: {
           200: offersResponseSchema,
           400: errorResponseSchema,
@@ -89,7 +91,20 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
     async (request) => {
       assertOwnRider(request.user, request.params.id);
       const live = await listLiveOffers(request.params.id);
-      return { offers: live.map((offer) => ({ offer_id: offer.offerId, order_id: offer.orderId })) };
+      const { details } = request.query;
+      return {
+        offers: live.map((offer) => ({
+          offer_id: offer.offerId,
+          order_id: offer.orderId,
+          ...(details && {
+            expires_at: offer.expiresAt.toISOString(),
+            expires_in_ms: offer.expiresInMs,
+            restaurant_name: offer.restaurantName,
+            pickup: offer.pickup,
+            drop: offer.drop,
+          }),
+        })),
+      };
     },
   );
 

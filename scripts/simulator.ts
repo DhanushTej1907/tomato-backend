@@ -7,8 +7,8 @@
 //   npm run simulate -- --orders 300                        300 orders in 2 minutes
 //   npm run simulate -- --orders 300 --count-redis          also count Redis commands (local only)
 //
-// The parts are in scripts/simulator/. The webhook secret is PAYMENT_WEBHOOK_SECRET from .env
-// (read through config.ts) and is never printed.
+// The parts are in scripts/simulator/. PAYMENT_WEBHOOK_SECRET and EVAL_KEY come from
+// .env (read through config.ts) and are never printed.
 import { parseArgs } from 'node:util';
 import { config } from '../src/config.js';
 import { sleep } from './simulator/api.js';
@@ -81,6 +81,7 @@ const options = {
   pingEveryMs: PING_EVERY_MS,
   pollEveryMs: POLL_EVERY_MS,
   webhookSecret: config.PAYMENT_WEBHOOK_SECRET,
+  evalKey: config.EVAL_KEY,
 };
 
 if (flags['count-redis'] && !(isLocal(options.baseUrl) && isLocal(config.REDIS_URL))) {

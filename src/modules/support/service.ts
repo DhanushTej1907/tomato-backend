@@ -21,6 +21,8 @@ export interface SupportSettings {
   startChat: StartChat | null;
   model: string;
   maxRequestsPerDay: number;
+  /** The part of maxRequestsPerDay that all website demos together may use. */
+  maxDemoRequestsPerDay: number;
   /** For the whole conversation with the AI, not for each request. */
   timeoutMs: number;
 }
@@ -41,7 +43,7 @@ export async function askSupport(
   const sentences = buildSentences(facts, timeline);
   const question = redact(body.question);
 
-  const ai = await askAi(settings, question, sentences, log);
+  const ai = await askAi(settings, user.demo === true, question, sentences, log);
   const answer = ai.text === null ? templateAnswer(question, facts, sentences) : fillBlanks(ai.text, sentences);
   const answeredBy = ai.text === null ? 'template' : 'ai';
 
@@ -97,7 +99,7 @@ interface AiResult {
 }
 
 /** Never throws: whatever goes wrong with the AI, the customer gets the template answer. */
-async function askAi(settings: SupportSettings, question: string, sentences: Sentences, log: FastifyBaseLogger): Promise<AiResult> {
+async function askAi(settings: SupportSettings, isDemo: boolean, question: string, sentences: Sentences, log: FastifyBaseLogger): Promise<AiResult> {
   const toolsUsed: ToolName[] = [];
   const useTemplate = (templateReason: TemplateReason): AiResult => ({ text: null, templateReason, toolsUsed });
   if (!settings.startChat) return useTemplate('NO_API_KEY');
@@ -110,6 +112,9 @@ async function askAi(settings: SupportSettings, question: string, sentences: Sen
 
     for (;;) {
       // Counted before each request, because every request uses Google's quota.
+      // A demo takes from the demos' share first. When that is empty it stops there, so refused
+      // demos never touch what is left for everybody else.
+      if (isDemo && !(await takeAiRequest(settings.maxDemoRequestsPerDay, 'demo'))) return useTemplate('DAILY_LIMIT');
       if (!(await takeAiRequest(settings.maxRequestsPerDay))) return useTemplate('DAILY_LIMIT');
       const mayCallTools = callsLeft > 0;
       const turn = await chat.send(input, { mayCallTools, signal });
