@@ -1,0 +1,115 @@
+/*
+ * The look of the whole site: change colours, fonts and spacing here and nowhere else.
+ * Tailwind turns each line into class names: --color-orange gives bg-orange and text-orange.
+ * The 3D city reads the same colours (scene/palette.ts). After changing a colour, run
+ * `npm run stills` so the still pictures match again.
+ */
+@import 'tailwindcss';
+@import '@fontsource-variable/baloo-2';
+@import '@fontsource-variable/figtree';
+
+/*
+ * The first page has two layouts, chosen by the shape of the screen: `wide:` puts the words beside
+ * the city, `tall:` puts them below it (phones and tablets held upright). TALL in CityStage.tsx
+ * must stay the same.
+ */
+@custom-variant wide (@media (min-aspect-ratio: 5/4));
+@custom-variant tall (@media not (min-aspect-ratio: 5/4));
+
+/* `static` keeps every variable, also those that only the 3D city uses. */
+@theme static {
+  /* Backgrounds */
+  --color-cream: #fff8ec;
+  --color-milk: #fffdf8;
+  --color-peach: #ffe3cc;
+  --color-peach-deep: #ffc79e;
+
+  /* Accents */
+  --color-orange: #ff8a2b;
+  --color-orange-bright: #ff9d4a;
+  --color-orange-ink: #ad4300; /* orange that is dark enough for text on cream */
+  --color-yellow: #ffd166;
+
+  /* Text */
+  --color-brown: #4a2a18;
+  --color-brown-soft: #755443;
+
+  /* Only in the 3D city */
+  --color-grass: #cfe3a4;
+  --color-leaf: #9cc56f;
+  --color-leaf-light: #b9d686;
+  --color-road: #fff1dc;
+  --color-soil: #eebb8d;
+  --color-wall-1: #fffaf0;
+  --color-wall-2: #ffe0c2;
+  --color-wall-3: #ffd98a;
+  --color-wall-4: #ffc3a3;
+  --color-roof-1: #f58a4b;
+  --color-roof-2: #e9775a;
+  --color-roof-3: #f7b05b;
+  --color-window: #a9dbe0;
+  --color-trunk: #a9714b;
+
+  /* Fonts */
+  --font-display: 'Baloo 2 Variable', 'Trebuchet MS', sans-serif;
+  --font-sans: 'Figtree Variable', 'Segoe UI', sans-serif;
+
+  /* Text sizes: smallest, growing with the screen's width (vw) and height (svh), largest */
+  --text-hero: clamp(2rem, min(7.6vw, 17svh - 1.7rem), 7.25rem);
+  --text-title: clamp(2.2rem, min(5.2vw, 9svh), 4.75rem);
+  --text-lead: clamp(1.125rem, 1.4vw, 1.375rem);
+
+  /* Spacing */
+  --spacing-gutter: clamp(1.25rem, 5vw, 5rem); /* left and right edge of the page */
+  --spacing-section: clamp(5rem, 12vw, 11rem); /* above and below a section */
+
+  /* Corners and shadows */
+  --radius-blob: 2.5rem;
+  --shadow-soft: 0 18px 50px -18px rgb(173 67 0 / 0.28);
+  --shadow-button: 0 10px 24px -8px rgb(255 138 43 / 0.7);
+}
+
+/* Upright screens have more height than width, so the headings may use more of the width. */
+@media not (min-aspect-ratio: 5/4) {
+  :root {
+    --text-hero: clamp(2.9rem, 13.5vw, 6.5rem);
+    --text-title: clamp(2.4rem, 10vw, 4.75rem);
+  }
+}
+
+@layer base {
+  html {
+    background: var(--color-cream);
+    scroll-behavior: smooth;
+  }
+  body {
+    font-family: var(--font-sans);
+    color: var(--color-brown);
+    overflow-x: clip;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    font-weight: 800;
+    line-height: 0.95;
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+  :focus-visible {
+    outline: 3px solid var(--color-orange-ink);
+    outline-offset: 4px;
+    border-radius: 0.5rem;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
