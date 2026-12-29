@@ -241,11 +241,51 @@ Every verified event is recorded and answered 200 `{"received", "duplicate", "re
 
 ## AI support
 
-The model receives the question and these tools: `get_order`, `get_order_timeline`, `get_rider_location`, `get_eta`, `classify_delay`. Each tool checks that the caller may see the order. The loop stops after 4 calls.
+`POST /api/support/ask` in `src/modules/support`. **The AI words the reply; our code supplies every fact.**
 
-A guard compares any status in the answer with the real one. On a mismatch, an LLM error or a used-up quota, a template built from the same tool results answers instead. The response includes those results as `facts`.
+1. Check the caller with `canViewOrder`, using the verified token. A stranger gets 403 before any AI call.
+2. Load the facts once (`facts.ts`): one Postgres query for the order, one for its history, one Redis read. Turn them into five ready-made sentences.
+3. Give Gemini the question and five tools. Each tool returns its sentence and a blank:
 
-`classify_delay` is plain code over `order_events` and `offers`: `PAYMENT_PENDING`, `RESTAURANT_PREP_SLOW`, `NO_RIDER_AVAILABLE`, `OFFERS_TIMING_OUT`, `RIDER_FAR_AWAY`, `RIDER_STALLED`, `NOT_LATE`. `GET /api/admin/delays` reports them for ops.
+| Tool | Blank |
+|---|---|
+| `get_order` | `{{STATUS}}` |
+| `get_order_timeline` | `{{HISTORY}}` |
+| `get_rider_location` | `{{RIDER}}` |
+| `get_eta` | `{{ETA}}` |
+| `classify_delay` | `{{DELAY}}` |
+
+4. Gemini replies with blanks, such as `Sorry about the wait! {{STATUS}} {{DELAY}}`.
+5. **The guard** (`guardProblem` in `answer.ts`) refuses the text if the AI wrote a fact itself: a digit, a status word, a time word, a reason or a person. It also refuses links, symbols, non-English letters and a text without `{{STATUS}}`.
+6. If it passes, our code puts the sentences into the blanks. Otherwise the template answers from the same sentences.
+
+- **Always an answer.** No key, a used-up daily limit, a failed or slow AI (10 s for the whole conversation) or a refused text all give the template. `answered_by` is `ai` or `template`, `template_reason` says why, and `facts` holds the raw values.
+- **Tools take no arguments.** The server has already chosen the order, so the AI cannot ask for another one. The conversation stops after 4 tool calls.
+- **What Google receives:** the question, our instructions and the tool sentences. No name, id or coordinates. `redact.ts` replaces emails, phone numbers, tokens and ids typed into the question before it is sent and before it is saved in `support_queries` (`model` is null when the template answered). `store: false` asks Google not to keep the conversation. On the free tier Google may still use inputs to improve its products.
+- **Quota.** 10 questions a minute per user (`RATE_LIMIT_SUPPORT`) and `GEMINI_DAILY_REQUESTS` for the whole server. It counts requests to Gemini, 2 to 5 per question, in one Redis counter per day, which starts at midnight Pacific like Google's. The SDK's own retries and hidden follow-up requests are off, because the counter would not see them. If Redis is down we cannot count, so the template answers.
+- **Model.** `gemini-3.5-flash-lite` *(default)*. On 29 Dec 2026 `gemini-3.8-flash` answered 503 `UNAVAILABLE` ("high demand") to every free-tier request, six out of six, with `interactions` and with a plain `generateContent`. The lite model answered all of ours, with both.
+- **When Google fails** we log the HTTP status, Google's error code (such as `service_unavailable`) and the model, never the message, the key or the question.
+- **Known limit.** The guard uses word lists, and no list holds every wording. That is why each AI answer must contain the real status sentence. The guard refuses too much rather than too little.
+- **One user can use up the day's AI answers.** The others then get the template, which is still correct.
+
+### Delay reasons
+
+`classifyDelay` (`delay.ts`) is a pure function without AI. Support and `GET /api/admin/delays` both use it. The limits are constants in that file *(defaults)*.
+
+| Order | Late when | Reason |
+|---|---|---|
+| PLACED | unpaid for 5 min | `PAYMENT_PENDING` |
+| ACCEPTED | longer than the restaurant's `avg_prep_min` | `RESTAURANT_PREP_SLOW` |
+| READY, no rider | 2 min, and 2 or more offers expired or were declined in the last 5 min | `OFFERS_TIMING_OUT` |
+| READY, no rider | 2 min, otherwise | `NO_RIDER_AVAILABLE` |
+| Has a rider | no ping for 60 s, or 10 min over the expected trip | `RIDER_STALLED` |
+| Has a rider, not picked up | over 3 km from the restaurant, 5 min or more after taking the order | `RIDER_FAR_AWAY` |
+| Any other open order | | `NOT_LATE` |
+
+- Riders up to 8 km away get offers, so being far is normal at first. That is why `RIDER_FAR_AWAY` waits 5 minutes.
+- We do not store where a rider started. The expected trip before pickup is therefore the longest normal one, 8 km (about 31 min); after pickup it is restaurant to customer.
+- A finished order has no reason (`null`). With Redis down only the time rule applies: a missing position is then our fault, not the rider's.
+- `GET /api/admin/delays` looks at open orders from the last 24 hours, the newest 1,000 at most. Older open orders were abandoned.
 
 ## Bonus features
 
@@ -261,6 +301,7 @@ A guard compares any status in the answer with the real one. On a mismatch, an L
 |---|---|---|---|
 | Location pings | 60 (`RATE_LIMIT_LOCATION`) | user | a rider pings every 5 s: 12 |
 | Creating orders | 300 (`RATE_LIMIT_ORDERS`) | user | a person places a few; the room is for a shared or company account |
+| Questions to AI support | 10 (`RATE_LIMIT_SUPPORT`) | user | a person asks one or two |
 | Everything else | 600 (`RATE_LIMIT_USER`) | user | a rider checks offers every 2 s: 30, plus a few accepts and status changes |
 | No valid token | 6,000 (`RATE_LIMIT_IP`) | IP address | high, because many people can share one address (an office, a mobile network) |
 
@@ -289,7 +330,7 @@ Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is
 
 Enums, which Postgres enforces: `user_role` customer, restaurant, rider, admin. `order_status` PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED. `offer_status` PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED. `payment_status` PENDING, PAID, REFUND_PENDING. `rider_status` ACTIVE, INACTIVE. `order_events.actor_role` is plain text, so it can also be `system` or `payment`.
 
-Redis keys: `riders:geo`, `riders:seen`, `bull:dispatch:*`.
+Redis keys: `riders:geo`, `riders:seen`, `bull:dispatch:*`, `support:ai:<day>`.
 
 ## API
 

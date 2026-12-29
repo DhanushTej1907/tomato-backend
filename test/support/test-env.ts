@@ -15,6 +15,8 @@ export const testEnv = {
   JWT_SECRET: 'test-only-jwt-secret-not-used-anywhere-real',
   PAYMENT_WEBHOOK_SECRET: 'whsec_test_fake',
   EVAL_ENABLED: 'true',
+  // Empty, even if this PC has a real key set: automated tests must never call Gemini.
+  GEMINI_API_KEY: '',
   // Short dispatch timings, so offer timeouts and retries take seconds, not minutes.
   OFFER_TTL_SECONDS: '2',
   DISPATCH_RETRY_SECONDS: '0.2,0.2,0.2,0.3',

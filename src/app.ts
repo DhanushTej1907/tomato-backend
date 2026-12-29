@@ -17,12 +17,16 @@ import { config } from './config.js';
 import { clientIp } from './lib/client-ip.js';
 import { errorHandler, notFoundHandler } from './lib/errors.js';
 import { registerRateLimit, type RateLimits } from './lib/rate-limit.js';
+import { adminRoutes } from './modules/admin/routes.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { formatUser } from './modules/auth/tokens.js';
 import { evalRoutes } from './modules/eval/routes.js';
 import { orderRoutes } from './modules/orders/routes.js';
 import { paymentRoutes } from './modules/payments/routes.js';
 import { riderRoutes } from './modules/riders/routes.js';
+import { geminiChat } from './modules/support/llm.js';
+import { supportRoutes } from './modules/support/routes.js';
+import type { SupportSettings } from './modules/support/service.js';
 import { trackingRoutes } from './modules/tracking/routes.js';
 
 /** Hides the value of ?token=... so tokens never reach the logs (CLAUDE.md, "Security"). */
@@ -39,6 +43,8 @@ export interface BuildAppOptions {
   rateLimits?: Partial<RateLimits>;
   /** Tests only: behave as on Render, where CF-Connecting-IP can be trusted. */
   behindRender?: boolean;
+  /** Tests only: a fake AI, a small daily limit or a short timeout. */
+  support?: Partial<SupportSettings>;
 }
 
 export async function buildApp({
@@ -46,6 +52,7 @@ export async function buildApp({
   logStream,
   rateLimits = {},
   behindRender = config.RENDER,
+  support = {},
 }: BuildAppOptions = {}) {
   const app = Fastify({
     // Never read X-Forwarded-For: a caller can put a made-up address in it. The real client's
@@ -94,6 +101,7 @@ export async function buildApp({
   const limits: RateLimits = {
     location: config.RATE_LIMIT_LOCATION,
     orders: config.RATE_LIMIT_ORDERS,
+    support: config.RATE_LIMIT_SUPPORT,
     user: config.RATE_LIMIT_USER,
     ip: config.RATE_LIMIT_IP,
     ...rateLimits,
@@ -154,6 +162,16 @@ export async function buildApp({
   await app.register(riderRoutes, { prefix: '/api/riders' });
   // Its own plugin scope: it reads raw bytes instead of JSON, and only it does.
   await app.register(paymentRoutes, { prefix: '/api/payments' });
+  await app.register(supportRoutes, {
+    prefix: '/api/support',
+    // Without a key there is no AI, and the template answers.
+    startChat: config.GEMINI_API_KEY ? geminiChat({ apiKey: config.GEMINI_API_KEY, model: config.GEMINI_MODEL }) : null,
+    model: config.GEMINI_MODEL,
+    maxRequestsPerDay: config.GEMINI_DAILY_REQUESTS,
+    timeoutMs: 10_000,
+    ...support,
+  });
+  await app.register(adminRoutes, { prefix: '/api/admin' });
   if (evalEnabled) {
     await app.register(evalRoutes, { prefix: '/api/eval' });
   }

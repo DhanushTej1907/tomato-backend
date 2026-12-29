@@ -44,6 +44,15 @@ services:
       # Upstash connection string, starting with rediss:// (TLS).
       - key: REDIS_URL
         sync: false
+      # Google AI Studio key for AI support. Without it the template answers.
+      - key: GEMINI_API_KEY
+        sync: false
+      # gemini-3.8-flash answered 503 (high demand) on the free tier on 29 Dec 2026; this one worked.
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      # Requests to Gemini per day for the whole server. Keep it below the limit in AI Studio.
+      - key: GEMINI_DAILY_REQUESTS
+        value: "100"
       # The value docs/BRIEF.md gives under "Test hooks".
       - key: PAYMENT_WEBHOOK_SECRET
         sync: false

@@ -33,7 +33,9 @@ const envSchema = z.object({
     .transform((value) => value === 'true'),
 
   GEMINI_API_KEY: z.string().optional(),
-  GEMINI_MODEL: z.string().default('gemini-3.8-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  // Requests to Gemini per day for the whole server; one question uses 2 to 5. 0 turns the AI off.
+  GEMINI_DAILY_REQUESTS: z.coerce.number().int().min(0).default(100),
 
   OFFER_TTL_SECONDS: positiveInt.default(30),
   RIDER_OFFLINE_SECONDS: positiveInt.default(60),
@@ -68,7 +70,7 @@ const envSchema = z.object({
   // below twice that is refused at startup: it would block riders who do nothing wrong.
   RATE_LIMIT_LOCATION: positiveInt.min(24).default(60),
   RATE_LIMIT_ORDERS: positiveInt.default(300),
-  RATE_LIMIT_SUPPORT: positiveInt.default(10), // used from Prompt 12 on
+  RATE_LIMIT_SUPPORT: positiveInt.default(10),
   RATE_LIMIT_USER: positiveInt.min(60).default(600),
   RATE_LIMIT_IP: positiveInt.default(6000),
 });

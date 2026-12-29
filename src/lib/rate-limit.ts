@@ -14,6 +14,8 @@ export interface RateLimits {
   location: number;
   /** Creating orders, per user. */
   orders: number;
+  /** Questions to AI support, per user. */
+  support: number;
   /** Everything else, per user. */
   user: number;
   /** Every request without a valid token, per IP address. */
@@ -23,7 +25,7 @@ export interface RateLimits {
 // Lets a route write `config: { rateLimit: 'location' }`. Without it, a route counts as 'user'.
 declare module 'fastify' {
   interface FastifyContextConfig {
-    rateLimit?: 'location' | 'orders' | 'none';
+    rateLimit?: 'location' | 'orders' | 'support' | 'none';
   }
 }
 

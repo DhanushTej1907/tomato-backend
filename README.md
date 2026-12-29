@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator).
 
 ## Orders
 
@@ -73,6 +73,25 @@ data: {"order_id":"5d6e7f80-...","eta":{"minutes":13,"stale":false}}
 ```
 
 `GET /api/orders/:id` also returns `rider` and `eta` in the same shape. Details are in [ARCHITECTURE.md](ARCHITECTURE.md), "Live tracking and ETA".
+
+## AI support
+
+`POST /api/support/ask` answers questions such as "where is my order?" and "why is it late?". Customers ask about their own orders (without `order_id`: their newest one), admins about any order.
+
+```json
+{"question": "Why is my order late?", "order_id": "<order id>"}
+```
+
+The AI (Google Gemini) only words the reply. Our code fills in the status, arrival time and delay reason from the order's data, and refuses an AI text that states such a fact itself. The response contains:
+
+- `answer`: the reply
+- `answered_by`: `ai` or `template` (a fixed text from the same facts)
+- `template_reason`: why the template answered: `NO_API_KEY`, `DAILY_LIMIT`, `AI_ERROR` or `GUARD_REJECTED`
+- `facts`: the status, ETA, delay reason and rider distance
+
+It works without an API key. The model is `GEMINI_MODEL` (default `gemini-3.5-flash-lite`). Restart `npm run dev` after changing `.env`: it is read only at the start. To turn the AI on, put `GEMINI_API_KEY` in `.env` ([Google AI Studio](https://aistudio.google.com/apikey)) and set `GEMINI_DAILY_REQUESTS` below [your daily limit](https://aistudio.google.com/rate-limit). On the free tier Google may use the questions to improve its products, so ask with test data only.
+
+`GET /api/admin/delays` (admin) lists the open orders that are late, with a reason for each and a count per reason. The rules are in [ARCHITECTURE.md](ARCHITECTURE.md), "Delay reasons".
 
 ## Load simulator
 
@@ -264,6 +283,7 @@ Each caller has a limit per minute, far above normal use, so that one broken or 
 |---|---|---|
 | Location pings, per user | 60 | a rider sends 12 (every 5 s) |
 | Creating orders, per user | 300 | a customer places a few |
+| Questions to AI support, per user | 10 | a person asks one or two |
 | All other requests, per user | 600 | a rider sends about 30 offer checks (every 2 s) and a few more |
 | Requests without a valid login, per IP address | 6,000 | many people can share one address |
 
@@ -289,3 +309,4 @@ The payment webhook and `/health` have no limit. An open live stream counts as o
 | Load simulator | Wrote `npm run simulate` (`scripts/simulator/`) and 23 tests: pretend customers and riders on the public API, a ledger that checks double assignment and capacity from the replies and again from the final state, live-stream checks, a Redis counter and the `--live` guard. Ran it 300 orders at a time and checked the result with separate SQL. Tested a suspected weakness on purpose and confirmed it: old unreachable orders delay new ones in a burst. Reported it, changed nothing in dispatch | Set 11 requirements before the plan (public API only, honest and repeatable numbers, no false capacity alarms, separate expected 409s, a report even after Ctrl+C, no loosened checks). After reading the plan, replaced the fixed 30.5 s late accept with the offer's real expiry without trusting the PC's clock, and asked for explicit server settings and the one-laptop note in the results |
 | Freed riders wake orders near them | Wrote the failing tests first (5 far old orders and 1 near new one: all 5 searches went to the far ones), then the fix: `searchWaitingOrders` takes the rider, reads their position and filters by distance in Postgres before the limit, for deliveries, cancels and accepts; 10 new tests, including a missing position and Redis down. The typecheck caught a wrong log call in the first version. Measured 3 bursts before and 3 after | Approved the fix after seeing the simulator's numbers; required a failing test first, the radius from the existing setting, the same change in every caller, no change to the accept transaction, tables or offer rules, and all six results shown |
 | Rate limiting and simulator fixes | Wrote the in-memory limiter, the client IP rule and their tests; found that `trustProxy: true` let a caller fake their IP, and checked on the live site that Cloudflare refuses a faked `CF-Connecting-IP`. Fixed the simulator's false "all orders delivered" and added the counted retry after a connection reset. Broke the per-user key and the webhook exemption on purpose to see a test fail | Set the requirements (per user, in memory, webhook and `/health` exempt, normal riders never limited, resets never hidden). Chose an own counter over a library so old entries are really deleted, and kept the existing limits. Allowed one retry only for pings, offer checks and final reads |
+| AI support and delay reasons | Wrote `POST /api/support/ask` (Gemini words the reply around blanks, our code fills in the facts, a guard refuses any fact the AI wrote itself, a template answers when the AI cannot), `classifyDelay`, `GET /api/admin/delays` and 71 tests with a fake AI; compared models and Google APIs with 12 real requests and found that only `gemini-3.8-flash` gave the 503s; checked Google's current docs and found that the SDK's default retries and follow-up requests would have used quota uncounted | Asked for the guard to cover ETA and delay reason too, a daily limit for the whole server, minimal data to Gemini and at most 5 real requests; read and approved the plan; corrected `RIDER_FAR_AWAY`, which would have called every rider 4 km away late the moment they accepted; doubted that the 503s were just a busy Google, tried `gemini-3.5-flash-lite` and asked for the comparison |
