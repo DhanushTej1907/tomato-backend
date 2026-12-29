@@ -28,6 +28,31 @@ export const errorResponseSchema = z.object({
   }),
 });
 
+/** The 429 answer, listed in /docs by every route that has a rate limit. */
+export const rateLimitedResponseSchema = z
+  .object({
+    error: z.object({
+      code: z.literal('RATE_LIMITED'),
+      message: z.string(),
+      details: z.object({ retry_after: z.number().int().meta({ description: 'Seconds to wait' }) }),
+      request_id: z.string(),
+    }),
+  })
+  .meta({
+    description:
+      'Too many requests in one minute. Wait `details.retry_after` seconds; the `Retry-After` header holds the same number.',
+    examples: [
+      {
+        error: {
+          code: 'RATE_LIMITED',
+          message: 'Too many requests, try again in 12 s',
+          details: { retry_after: 12 },
+          request_id: '4f1c2a9e-6d0b-4c1e-9a57-0c8f5b3e7d21',
+        },
+      },
+    ],
+  });
+
 function sendError(
   reply: FastifyReply,
   request: FastifyRequest,

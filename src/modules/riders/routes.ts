@@ -1,7 +1,7 @@
 // HTTP only: check the token, validate, call the location store or dispatch, answer.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { AppError, errorResponseSchema } from '../../lib/errors.js';
+import { AppError, errorResponseSchema, rateLimitedResponseSchema } from '../../lib/errors.js';
 import { assertOwnRider, requireRole } from '../auth/guards.js';
 import { acceptOffer, declineOffer } from '../dispatch/accept.js';
 import { listLiveOffers } from '../dispatch/offers.js';
@@ -22,6 +22,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
   app.post(
     '/:id/location',
     {
+      config: { rateLimit: 'location' },
       // Before body validation, so a request with no token gets 401, not a 400 about its body.
       onRequest: requireRole('rider'),
       schema: {
@@ -41,6 +42,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
           400: errorResponseSchema,
           401: errorResponseSchema,
           403: errorResponseSchema,
+          429: rateLimitedResponseSchema,
           503: errorResponseSchema,
         },
       },
@@ -80,6 +82,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
           400: errorResponseSchema,
           401: errorResponseSchema,
           403: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },
@@ -113,6 +116,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
           403: errorResponseSchema,
           404: errorResponseSchema,
           409: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },
@@ -143,6 +147,7 @@ export async function riderRoutes(fastify: FastifyInstance): Promise<void> {
           403: errorResponseSchema,
           404: errorResponseSchema,
           409: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },

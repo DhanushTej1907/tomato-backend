@@ -251,7 +251,26 @@ A guard compares any status in the answer with the real one. On a mismatch, an L
 
 - **Batching.** A rider holding one order not yet picked up scores higher for another from the same restaurant, or one within 500 m, if the detour adds at most 30%. The capacity guard still applies. Batched orders share a `batch_id`.
 - **Surge.** Ratio = waiting READY orders ÷ free riders within 3 km. Above 1.5, start at 5 km, allow a 50% detour and serve the oldest orders first. The 30 s offer window never changes.
-- **Rate limiting.** In memory, per user (per IP without a token), all limits from env. Limits are generous because the graders' simulator may run from one IP.
+- **Rate limiting.** Built: see the next section.
+
+## Rate limiting
+
+`src/lib/rate-limit.ts`. One hook runs before every route and before the login check. It counts requests per caller in windows of one minute. Over the limit the answer is 429 `RATE_LIMITED` with `details.retry_after` and a `Retry-After` header, until the caller's minute ends.
+
+| Bucket | Limit per minute (env) | Counted per | What normal use needs |
+|---|---|---|---|
+| Location pings | 60 (`RATE_LIMIT_LOCATION`) | user | a rider pings every 5 s: 12 |
+| Creating orders | 300 (`RATE_LIMIT_ORDERS`) | user | a person places a few; the room is for a shared or company account |
+| Everything else | 600 (`RATE_LIMIT_USER`) | user | a rider checks offers every 2 s: 30, plus a few accepts and status changes |
+| No valid token | 6,000 (`RATE_LIMIT_IP`) | IP address | high, because many people can share one address (an office, a mobile network) |
+
+- **Who is counted.** The user id comes from a token whose signature was checked. A forged token counts against the sender's IP, so nobody can use up another user's limit. Each request counts in one bucket, so pings never use up a rider's other calls.
+- **Never limited.** `/health` (the uptime ping) and the payment webhook, because a refused payment event would leave a paid order waiting. The webhook is protected by its signature. An open tracking stream counts as one request, when it opens.
+- **Riders are safe by design.** The server refuses to start with a ping limit below 24 or a user limit below 60, twice what a normal rider sends.
+- **The real IP.** On Render a request passes Cloudflare and then Render's proxy, so the connection's address is the proxy's. We read `CF-Connecting-IP`, and only when `RENDER=true`, which Render sets itself. Cloudflare writes this header and answers 403 (error 1000) to a caller who sends one; checked on the live site on 29 Dec 2026. `X-Forwarded-For` is never read (`trustProxy: false`): Cloudflare adds to what the caller sent, so its first address can be made up. This relies on Render taking public traffic only through Cloudflare, which is what we see but found in no Render document. IPv6 is counted per /64 block, because one connection owns the whole block.
+- **Memory.** The counts are in a `Map`, so they cost no Redis commands. A timer deletes finished entries every minute.
+- **One server only.** Two servers would each count on their own, so a caller could send up to twice the limit; this happens for a moment during a deploy. A restart starts every count again. More servers would need shared counters in Redis.
+- **Known limit of fixed windows.** A caller can send a full minute's requests just before a window ends and again just after. That is fine for stopping floods.
 
 ## Data model
 
@@ -310,6 +329,8 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 - **Double assignment:** `ledger.ts` records every accept that got 200. Two for one order fail the run, and at the end every order's `rider_id` must be the recorded rider. An order that cannot be read back fails the run too.
 - **Capacity without false alarms:** the server changes a rider's load at some moment between a request and its reply. An order is counted from the accept's reply until just before DELIVERED is sent, so the count is never above the true load, and going over capacity is always real.
 - **Late accepts:** `GET /api/riders/:id/offers` lists an offer only while `expires_at > now()` by the database clock. An unanswered offer that leaves the list has therefore expired by the server's own word, and an accept sent then must get 409. No client clock and no `OFFER_TTL_SECONDS` is involved.
+- **Connection resets:** a ping, an offer check and the final read of an order are sent once more after an `ECONNRESET`, because repeating them changes nothing. Creates, accepts, payments and status changes are never repeated. The report always shows every reset and when it happened. One answered on the retry does not fail the run; any other does.
+- **True ending:** an order whose create, payment or status change failed is "stuck". The run ends when every order is delivered or stuck, and the report names the request that failed.
 - **Older runs:** each run is a new city at a random place, out of the 8 km range of older orders and riders. Orders left without a rider are cancelled after the check.
 - **It found a weakness, now fixed:** `searchWaitingOrders` took the oldest waiting orders wherever they were, so 5 old orders with no rider in range stopped freed riders from waking newer ones. In a burst with 30 such orders, the p95 from READY to the first offer was 66 s before the fix (three runs) and 36 to 47 s after it (three runs).
 
@@ -321,7 +342,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 | Postgres guards, not a Redis lock, for correctness | safe if Redis fails | a short row lock per accept | same design |
 | Current search per order kept in memory | no Redis commands | with two instances (a deploy) two retry chains can run for one order for a while: wasted work, never a double offer, never a stranded order | keep it in Redis |
 | One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
-| SSE hub and rate limits in memory | no Redis commands spent | announcements stay in one instance; a second one (a deploy) is caught up by the 15 s heartbeat re-read | Redis pub/sub and shared counters |
+| SSE hub and rate limits in memory | no Redis commands spent | announcements stay in one instance; a second one (a deploy) is caught up by the 15 s heartbeat re-read; rate limits are right for one server only | Redis pub/sub and shared counters |
 | BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |
 | Straight-line ETA | free, instant, checkable by hand | ignores roads and traffic | routing API |
 | Free tiers | no cost | Render sleeps without a ping, Neon wakes slowly | paid plans |

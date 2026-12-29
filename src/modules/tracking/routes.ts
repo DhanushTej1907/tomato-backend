@@ -1,7 +1,7 @@
 // HTTP only: check the token and access, then hand the connection to the tracking hub.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { errorResponseSchema } from '../../lib/errors.js';
+import { errorResponseSchema, rateLimitedResponseSchema } from '../../lib/errors.js';
 import { authenticateWithQueryToken } from '../auth/guards.js';
 import { orderIdParamsSchema } from '../orders/schemas.js';
 import { assertCanViewOrder, getOrder } from '../orders/service.js';
@@ -40,6 +40,7 @@ export async function trackingRoutes(fastify: FastifyInstance): Promise<void> {
           401: errorResponseSchema,
           403: errorResponseSchema,
           404: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },

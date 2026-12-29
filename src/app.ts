@@ -14,7 +14,9 @@ import {
 } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { config } from './config.js';
+import { clientIp } from './lib/client-ip.js';
 import { errorHandler, notFoundHandler } from './lib/errors.js';
+import { registerRateLimit, type RateLimits } from './lib/rate-limit.js';
 import { authRoutes } from './modules/auth/routes.js';
 import { formatUser } from './modules/auth/tokens.js';
 import { evalRoutes } from './modules/eval/routes.js';
@@ -33,13 +35,22 @@ export interface BuildAppOptions {
   evalEnabled?: boolean;
   /** Tests only: write log lines here, at level info, to check what reaches the logs. */
   logStream?: Writable;
+  /** Tests only: small limits, so a test need not send hundreds of requests. */
+  rateLimits?: Partial<RateLimits>;
+  /** Tests only: behave as on Render, where CF-Connecting-IP can be trusted. */
+  behindRender?: boolean;
 }
 
-export async function buildApp({ evalEnabled = config.EVAL_ENABLED, logStream }: BuildAppOptions = {}) {
+export async function buildApp({
+  evalEnabled = config.EVAL_ENABLED,
+  logStream,
+  rateLimits = {},
+  behindRender = config.RENDER,
+}: BuildAppOptions = {}) {
   const app = Fastify({
-    // Render's proxy sits in front of us; trust its X-Forwarded-For so request.ip is the
-    // real client, which the rate limiter will key on.
-    trustProxy: true,
+    // Never read X-Forwarded-For: a caller can put a made-up address in it. The real client's
+    // IP comes from lib/client-ip.ts.
+    trustProxy: false,
     // Our own UUID for every request. It appears in each log line, in the x-request-id
     // header and in error bodies, so one id links a client's report to our logs.
     genReqId: () => randomUUID(),
@@ -52,7 +63,7 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED, logStream }:
         req: (request: FastifyRequest) => ({
           method: request.method,
           url: maskTokenInUrl(request.url),
-          remoteAddress: request.ip,
+          remoteAddress: clientIp(request, behindRender),
         }),
       },
     },
@@ -78,6 +89,16 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED, logStream }:
     verify: { algorithms: ['HS256'] },
     formatUser,
   });
+
+  // After JWT (it checks tokens) and before every route. /health and the webhook opt out.
+  const limits: RateLimits = {
+    location: config.RATE_LIMIT_LOCATION,
+    orders: config.RATE_LIMIT_ORDERS,
+    user: config.RATE_LIMIT_USER,
+    ip: config.RATE_LIMIT_IP,
+    ...rateLimits,
+  };
+  registerRateLimit(app, limits, behindRender);
 
   // OpenAPI description built from every route's Zod schema, and a try-it page at /docs.
   // Registered before any route, so it sees them all.
@@ -107,6 +128,7 @@ export async function buildApp({ evalEnabled = config.EVAL_ENABLED, logStream }:
   app.get(
     '/health',
     {
+      config: { rateLimit: 'none' }, // the uptime pinger and Render's health check must always get in
       schema: {
         summary: 'Liveness check',
         description: 'Answers from memory. Touches no database.',

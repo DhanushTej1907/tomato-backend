@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), and a load simulator with [measured results](#load-simulator).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator).
 
 ## Orders
 
@@ -76,7 +76,7 @@ data: {"order_id":"5d6e7f80-...","eta":{"minutes":13,"stale":false}}
 
 ## Load simulator
 
-`npm run simulate` ([scripts/simulator.ts](scripts/simulator.ts)) behaves like a small city, using only the public HTTP API and the signed payment webhook. Customers place and pay for orders at a steady rate and restaurants mark them READY. Riders ping every 5 s, ask for offers every 2 s, ignore 10 % of them and deliver the rest. At the end it reads every order back and compares it with what each request was told. It exits with code 1 if two accepts for one order succeeded, a rider went over capacity, an order's final `rider_id` is not the rider who got the 200, a live stream missed something, or any unexpected error came back.
+`npm run simulate` ([scripts/simulator.ts](scripts/simulator.ts)) behaves like a small city, using only the public HTTP API and the signed payment webhook. Customers place and pay for orders at a steady rate and restaurants mark them READY. Riders ping every 5 s, ask for offers every 2 s, ignore 10 % of them and deliver the rest. At the end it reads every order back and compares it with what each request was told. It exits with code 1 if two accepts for one order succeeded, a rider went over capacity, an order's final `rider_id` is not the rider who got the 200, a live stream missed something, or any unexpected error came back. It also names the request that failed when orders could not be delivered, and always shows the number of 429 answers and connection resets. After a reset it repeats only a ping, an offer check or the final read of an order, once; never a create, accept, payment or status change.
 
 With the local server running (`npm run dev`) in another window:
 
@@ -91,7 +91,7 @@ Other flags: `--url`, `--riders`, `--customers`, `--limit` (stop after this many
 
 ### Results
 
-Measured on 28 Dec 2026. **The simulator, the server, Postgres and Redis all ran on one laptop** (Intel i5-1135G7, 8 GB RAM, Windows 11, databases in Docker), so there was almost no network delay and everything shared one CPU. These are not the live site's numbers: the simulator has not been run against it.
+Measured on 28 Dec 2026. **The simulator, the server, Postgres and Redis all ran on one laptop** (Intel i5-1135G7, 8 GB RAM, Windows 11, databases in Docker), so there was almost no network delay and everything shared one CPU. These are not the live site's numbers.
 
 - Server: `npm run build`, then `node dist/server.js` with `OFFER_TTL_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `SEARCH_RADIUS_KM=3,5,8`, `DISPATCH_RETRY_SECONDS=5,10,20,30`, `TRACK_HEARTBEAT_SECONDS=15`, `LOG_LEVEL=warn`, and a database that was empty before run 1.
 - Simulator: `--orders 300 --riders 100 --customers 20 --duration 120 --speed 30`, rider capacity 2, three runs in a row. All three are shown.
@@ -122,6 +122,8 @@ How to read them:
 - The API does not tell a rider where a restaurant is, so the pretend riders drive to a made-up pickup point in the same area.
 
 **Burst (stress test).** 300 orders in 5 s for 100 riders who can carry 200 at a time, so about 100 orders must wait for a delivery (`--orders 300 --duration 5 --limit 300 --count-redis`, same server settings). On a database with no old orders, two runs gave a READY to first offer p95 of 42.0 s and 37.3 s.
+
+**One customer, with the rate limits on.** On 29 Dec 2026, on the same laptop, one customer placed all 300 orders in 2 minutes (`--orders 300 --customers 1`) with the default limits (60 / 300 / 600 / 6,000 a minute). Of 18,576 requests, **none got a 429**. All 300 orders were delivered after 231 s, with no double assignment, capacity breach or unexpected error. Most limits are far away here: the customer creates about 150 orders a minute, and each rider sends 12 pings and about 30 offer checks.
 
 ### A weakness it found, and the fix
 
@@ -251,8 +253,21 @@ Every error has the same shape, whatever went wrong:
 | 404 | Not found (`NOT_FOUND`, `ORDER_NOT_FOUND`, `RESTAURANT_NOT_FOUND`) |
 | 409 | Conflict with the current state (`INVALID_TRANSITION`, `PAYMENT_PENDING`) |
 | 422 | Idempotency key reused with a different body (`IDEMPOTENCY_KEY_REUSED`) |
-| 429 | Rate limited |
+| 429 | Too many requests in one minute (`RATE_LIMITED`): wait `details.retry_after` seconds, also in the `Retry-After` header. See [Rate limits](#rate-limits) |
 | 500 | Unexpected error (`INTERNAL_ERROR`): no internal details are returned |
+
+## Rate limits
+
+Each caller has a limit per minute, far above normal use, so that one broken or hostile client cannot slow the server for everyone.
+
+| Requests | Limit per minute | Normal use |
+|---|---|---|
+| Location pings, per user | 60 | a rider sends 12 (every 5 s) |
+| Creating orders, per user | 300 | a customer places a few |
+| All other requests, per user | 600 | a rider sends about 30 offer checks (every 2 s) and a few more |
+| Requests without a valid login, per IP address | 6,000 | many people can share one address |
+
+The payment webhook and `/health` have no limit. An open live stream counts as one request. Change the limits with the `RATE_LIMIT_*` settings in `.env`. The counts are kept in memory, which is right for one server only ([ARCHITECTURE.md](ARCHITECTURE.md), "Rate limiting").
 
 ## AI usage log
 
@@ -273,3 +288,4 @@ Every error has the same shape, whatever went wrong:
 | Live tracking and ETA | Wrote `GET /api/orders/:id/track` (SSE): a hub in memory that routes order announcements (sent only after each commit) and rider pings to the right streams with no Postgres query, subscribe-before-snapshot with forward-only merging so no update is lost, a 15 s heartbeat that re-reads orders and positions only while streams are open, stale and unavailable locations, closing on DELIVERED/CANCELLED and on shutdown, dropping slow clients, `?token=` for this route only; the pure `estimateEtaMinutes`; `rider` and `eta` on `GET /api/orders/:id`; 30 min position retention with guards; 43 new tests, including real HTTP streams; broke subscribe-before-snapshot on purpose to see the gap test fail | Set 10 requirements before the plan (no lost update in the snapshot gap, no Postgres on pings, heartbeat re-read for two servers during a deploy, null rider and ETA before assignment, stale marking, no rider after delivery, auth before the stream, proxy headers, slow clients, shutdown, Redis down). Chose to keep positions 30 min and a stale-marked ETA; then asked for guards so silent riders cannot crowd `findNearby`, idle mode still starts after 75 s, an idle sweeper sends nothing, and a silent rider gets no offers. After reading the plan, added: listen for disconnect before loading, clean close on a failed snapshot, retry on a failed heartbeat, and keeping plugin headers through `hijack()` |
 | Load simulator | Wrote `npm run simulate` (`scripts/simulator/`) and 23 tests: pretend customers and riders on the public API, a ledger that checks double assignment and capacity from the replies and again from the final state, live-stream checks, a Redis counter and the `--live` guard. Ran it 300 orders at a time and checked the result with separate SQL. Tested a suspected weakness on purpose and confirmed it: old unreachable orders delay new ones in a burst. Reported it, changed nothing in dispatch | Set 11 requirements before the plan (public API only, honest and repeatable numbers, no false capacity alarms, separate expected 409s, a report even after Ctrl+C, no loosened checks). After reading the plan, replaced the fixed 30.5 s late accept with the offer's real expiry without trusting the PC's clock, and asked for explicit server settings and the one-laptop note in the results |
 | Freed riders wake orders near them | Wrote the failing tests first (5 far old orders and 1 near new one: all 5 searches went to the far ones), then the fix: `searchWaitingOrders` takes the rider, reads their position and filters by distance in Postgres before the limit, for deliveries, cancels and accepts; 10 new tests, including a missing position and Redis down. The typecheck caught a wrong log call in the first version. Measured 3 bursts before and 3 after | Approved the fix after seeing the simulator's numbers; required a failing test first, the radius from the existing setting, the same change in every caller, no change to the accept transaction, tables or offer rules, and all six results shown |
+| Rate limiting and simulator fixes | Wrote the in-memory limiter, the client IP rule and their tests; found that `trustProxy: true` let a caller fake their IP, and checked on the live site that Cloudflare refuses a faked `CF-Connecting-IP`. Fixed the simulator's false "all orders delivered" and added the counted retry after a connection reset. Broke the per-user key and the webhook exemption on purpose to see a test fail | Set the requirements (per user, in memory, webhook and `/health` exempt, normal riders never limited, resets never hidden). Chose an own counter over a library so old entries are really deleted, and kept the existing limits. Allowed one retry only for pings, offer checks and final reads |

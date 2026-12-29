@@ -58,10 +58,18 @@ const envSchema = z.object({
     .transform((text) => text.split(',').map((part) => Number(part.trim())))
     .pipe(z.array(z.number().positive()).min(1)),
 
-  RATE_LIMIT_LOCATION: positiveInt.default(60),
+  // Render sets RENDER=true by itself. It tells us which IP header to believe (lib/client-ip.ts).
+  RENDER: z
+    .string()
+    .optional()
+    .transform((value) => value === 'true'),
+
+  // Requests per minute. A normal rider sends 12 pings and 30 offer checks a minute, so a limit
+  // below twice that is refused at startup: it would block riders who do nothing wrong.
+  RATE_LIMIT_LOCATION: positiveInt.min(24).default(60),
   RATE_LIMIT_ORDERS: positiveInt.default(300),
-  RATE_LIMIT_SUPPORT: positiveInt.default(10),
-  RATE_LIMIT_USER: positiveInt.default(600),
+  RATE_LIMIT_SUPPORT: positiveInt.default(10), // used from Prompt 12 on
+  RATE_LIMIT_USER: positiveInt.min(60).default(600),
   RATE_LIMIT_IP: positiveInt.default(6000),
 });
 

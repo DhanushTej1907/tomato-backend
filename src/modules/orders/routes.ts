@@ -4,7 +4,7 @@
 // gets 401 rather than a 400 about its body.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { errorResponseSchema } from '../../lib/errors.js';
+import { errorResponseSchema, rateLimitedResponseSchema } from '../../lib/errors.js';
 import { authenticate, requireRole } from '../auth/guards.js';
 import {
   changeStatusBodySchema,
@@ -25,6 +25,7 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
   app.post(
     '',
     {
+      config: { rateLimit: 'orders' },
       onRequest: requireRole('customer'),
       schema: {
         summary: 'Place an order (idempotent)',
@@ -43,6 +44,7 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
           403: errorResponseSchema,
           404: errorResponseSchema,
           422: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },
@@ -78,6 +80,7 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
           401: errorResponseSchema,
           403: errorResponseSchema,
           404: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },
@@ -114,6 +117,7 @@ export async function orderRoutes(fastify: FastifyInstance): Promise<void> {
           403: errorResponseSchema,
           404: errorResponseSchema,
           409: errorResponseSchema,
+          429: rateLimitedResponseSchema,
         },
       },
     },

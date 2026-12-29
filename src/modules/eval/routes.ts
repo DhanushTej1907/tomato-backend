@@ -2,7 +2,7 @@
 // not exist at all: callers get the normal 404 and /docs does not list it.
 import type { FastifyInstance } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
-import { errorResponseSchema } from '../../lib/errors.js';
+import { errorResponseSchema, rateLimitedResponseSchema } from '../../lib/errors.js';
 import type { TokenClaims } from '../auth/tokens.js';
 import { createActorsBodySchema, createActorsResponseSchema } from './schemas.js';
 import { createActors } from './service.js';
@@ -19,7 +19,7 @@ export async function evalRoutes(fastify: FastifyInstance): Promise<void> {
           'Test hook for automated graders. No token needed. Restaurants are placed within about 2 km of `near`, and each rider gets a starting position within about 2 km of `near`, so they can get offers for 60 s before their first ping. Only available when EVAL_ENABLED=true.',
         tags: ['eval'],
         body: createActorsBodySchema,
-        response: { 200: createActorsResponseSchema, 400: errorResponseSchema },
+        response: { 200: createActorsResponseSchema, 400: errorResponseSchema, 429: rateLimitedResponseSchema },
       },
     },
     async (request) => {

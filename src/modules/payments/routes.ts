@@ -1,7 +1,7 @@
 // POST /api/payments/webhook: the payment provider tells us a payment happened.
 //
 // No JWT: the provider proves who it is with an HMAC signature over the exact bytes it sent.
-// Prompt 11 (rate limits) must exempt this route, so a provider retry is never refused.
+// It has no rate limit, so a provider's retry is never refused.
 import type { FastifyInstance } from 'fastify';
 import { errorResponseSchema, AppError } from '../../lib/errors.js';
 import { config } from '../../config.js';
@@ -22,6 +22,7 @@ export async function paymentRoutes(app: FastifyInstance): Promise<void> {
   app.post(
     '/webhook',
     {
+      config: { rateLimit: 'none' },
       // The schemas below describe the route in /docs, but must not run before the
       // signature check (the body is still raw bytes here). This compiler accepts
       // everything; the handler verifies, then parses with webhookBodySchema itself.
