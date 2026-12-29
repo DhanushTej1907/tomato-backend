@@ -1,6 +1,7 @@
 // The pretend riders. Each one runs two loops at the same time: pingLoop sends the position
 // every 5 s, always, and offerLoop asks for offers every 2 s. After an accept, drive()
-// delivers the rider's orders one after another.
+// delivers the rider's orders one after another, or two of them on one route when the server
+// says they are a batch.
 import { AVERAGE_SPEED_KMH, ROAD_FACTOR } from '../../src/lib/eta.js';
 import { haversineKm, type Point } from '../../src/lib/geo.js';
 import { outcomeUnknown, sleep, succeeded, type Api, type Reply } from './api.js';
@@ -29,6 +30,9 @@ export interface Rider {
   leg: Leg;
   /** Accepted orders, oldest first. The first one is being delivered now. */
   toDeliver: string[];
+  /** Accepted orders that the server put in a batch with the order before them in toDeliver. */
+  batchedWithPrevious: Set<string>;
+  pickedUp: Set<string>;
   driving: Promise<void> | null;
   /** Offers this rider chose not to answer: offer id -> order id. */
   ignored: Map<string, string>;
@@ -55,6 +59,10 @@ export interface RiderWorld {
   offersIgnored: number;
   /** Late accepts the server refused with 409 OFFER_EXPIRED, as it must. */
   lateAcceptsRefused: number;
+  /** Straight-line km that all riders drove for orders. */
+  kmDriven: number;
+  /** Batches whose two orders were really collected on one trip. */
+  batchesDriven: number;
 }
 
 /** Where a rider on this leg is at `nowMs`. */
@@ -163,6 +171,7 @@ async function accept(
   if (succeeded(reply)) {
     world.ledger.accepted(orderId, rider.id, Date.now());
     rider.toDeliver.push(orderId);
+    if (reply.body.order.batch_id) rider.batchedWithPrevious.add(orderId);
     rider.driving ??= drive(world, rider).finally(() => {
       rider.driving = null;
     });
@@ -174,30 +183,45 @@ async function accept(
   return reply.code === 'OFFER_EXPIRED' ? 'EXPIRED' : 'OTHER';
 }
 
-/** Delivers the rider's orders one after another until none is left. */
+/**
+ * Delivers the rider's orders, oldest first, until none is left. The two orders of a batch are
+ * one route: collect both, deliver the first, then the second. A batch can form while the rider
+ * is on the way to the first restaurant, so we look for it only after that pickup.
+ */
 async function drive(world: RiderWorld, rider: Rider): Promise<void> {
   while (rider.toDeliver.length > 0 && !world.stop.aborted) {
-    await deliver(world, rider, rider.toDeliver[0]!);
+    const orderId = rider.toDeliver[0]!;
+    if (!rider.pickedUp.has(orderId)) await pickUp(world, rider, orderId);
+    const next = rider.toDeliver[1];
+    if (next && rider.batchedWithPrevious.has(next)) {
+      await pickUp(world, rider, next);
+      if (rider.pickedUp.has(orderId) && rider.pickedUp.has(next)) world.batchesDriven++;
+      // Could not be collected: it is given up already, so do not try it again.
+      else if (!rider.pickedUp.has(next)) rider.toDeliver.splice(1, 1);
+    }
+    if (rider.pickedUp.has(orderId)) await dropOff(world, rider, orderId);
     rider.toDeliver.shift();
   }
 }
 
-async function deliver(world: RiderWorld, rider: Rider, orderId: string): Promise<void> {
-  const { api, ledger, stop } = world;
-  const trip = world.trips.get(orderId)!;
-  const setStatus = (status: string) =>
-    api.call(status, 'POST', `/api/orders/${orderId}/status`, { token: rider.token, body: { status } });
+const setStatus = (world: RiderWorld, rider: Rider, orderId: string, status: string) =>
+  world.api.call(status, 'POST', `/api/orders/${orderId}/status`, { token: rider.token, body: { status } });
 
-  await travel(world, rider, trip.pickup);
-  if (stop.aborted) return;
-  const pickedUp = await setStatus('PICKED_UP');
-  if (!succeeded(pickedUp)) return world.giveUp(orderId, 'PICKED_UP', pickedUp);
+async function pickUp(world: RiderWorld, rider: Rider, orderId: string): Promise<void> {
+  await travel(world, rider, world.trips.get(orderId)!.pickup);
+  if (world.stop.aborted) return;
+  const reply = await setStatus(world, rider, orderId, 'PICKED_UP');
+  if (succeeded(reply)) rider.pickedUp.add(orderId);
+  else world.giveUp(orderId, 'PICKED_UP', reply);
+}
 
-  await travel(world, rider, trip.drop);
+async function dropOff(world: RiderWorld, rider: Rider, orderId: string): Promise<void> {
+  const { ledger, stop } = world;
+  await travel(world, rider, world.trips.get(orderId)!.drop);
   if (stop.aborted) return;
   // Before the request, not after: see "Capacity without false alarms" in ledger.ts.
   ledger.deliverySent(orderId, rider.id);
-  const reply = await setStatus('DELIVERED');
+  const reply = await setStatus(world, rider, orderId, 'DELIVERED');
   if (succeeded(reply)) return ledger.delivered(orderId, Date.now());
   if (!outcomeUnknown(reply)) ledger.deliveryRefused(orderId, rider.id);
   world.giveUp(orderId, 'DELIVERED', reply);
@@ -210,4 +234,5 @@ async function travel(world: RiderWorld, rider: Rider, to: Point): Promise<void>
   const ms = travelMs(from, to, world.speed);
   rider.leg = { from, to, startMs: nowMs, endMs: nowMs + ms };
   await sleep(ms, world.stop);
+  if (!world.stop.aborted) world.kmDriven += haversineKm(from, to);
 }

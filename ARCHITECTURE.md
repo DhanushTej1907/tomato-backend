@@ -82,7 +82,7 @@ This table is `TRANSITIONS` in `src/modules/orders/transitions.ts`, and /docs sh
 1. The restaurant marks the order READY. After the commit, `onOrderReady` queues `find-rider {orderId, round: 1, attempt: 0}` and records it in memory as the order's current search (`searches.ts`).
 2. The worker stops if this process queued the job and has since queued a newer search for the order (`SUPERSEDED`), or if the order is not READY, has a rider, or has a PENDING offer. A job queued by another process counts as current: during a deploy two processes share the queue, and comparing only against "my latest job" would drop the other process's newer job and strand the order (the two-process race test caught this). Replaced job ids are kept 2 minutes; an order's entry goes on accept, on cancel, when a job finds the order closed, and after 5 minutes untouched.
 3. `findNearby` lists online riders around the restaurant, nearest first. The radius is 3, 5, then 8 km by attempt in round 1, and always 8 km from round 2 on (`radiusKmFor`), so it never shrinks.
-4. One Postgres query keeps riders who are ACTIVE, below capacity, hold no PENDING offer and were not asked about this order in this round. The order is kept, so the score is distance (batching changes this).
+4. One Postgres query keeps riders who are ACTIVE, below capacity, hold no PENDING offer and were not asked about this order in this round. `rankRiders` then sorts them: batch, free, busy, each nearest first (see "Batching").
 5. `createOffer` is one transaction: the **order lock** (`pg_advisory_xact_lock` on the order id), INSERT the PENDING offer with `expires_at = now() + 30 s`, then re-read the order (still READY, no rider) or roll back. `23505` on the per-rider index means "try the next rider"; on the per-order index, "already offered". After the commit an `offer-timeout` job is queued for 30 s + 250 ms.
 6. `offer-timeout` expires the offer only if `expires_at <= now()` by the database clock; if it ran early it re-queues itself for the time left. After expiry it queues `find-rider` with the same round and attempt, so the rider who let it lapse is skipped and the radius stays as wide.
 
@@ -145,7 +145,7 @@ Constraints back this up if the code ever has a bug, and their refusals are 409s
 - `offers`: unique `(order_id) WHERE status = 'PENDING'`, unique `(order_id) WHERE status = 'ACCEPTED'`, unique `(rider_id) WHERE status = 'PENDING'`
 - `riders`: `CHECK (active_load BETWEEN 0 AND capacity)`
 
-The answer is 200 `{"offer_id", "order_id", "status": "ACCEPTED", "order"}`, where `order` is the order JSON with `rider_id` *(default; the brief gives no body)*. After the commit the order's in-memory search is forgotten, and if the rider still has room, `searchWaitingOrders(riderId, 2)` runs in the background (not awaited, so the accept never waits for Redis): while the rider held a PENDING offer every search skipped them, so waiting orders should not sit until their next retry.
+The answer is 200 `{"offer_id", "order_id", "status": "ACCEPTED", "order"}`, where `order` is the order JSON with `rider_id` and `batch_id` *(default; the brief gives no body)*. After the commit `tryFormBatch` runs (see "Batching"), the order's in-memory search is forgotten, and if the rider still has room, `searchWaitingOrders(riderId, 2)` runs in the background (not awaited, so the accept never waits for Redis): while the rider held a PENDING offer every search skipped them, so waiting orders should not sit until their next retry.
 
 Redis only helps: it finds nearby riders and holds the jobs. If Redis is wrong, slow or empty, no order is assigned twice, and accept never touches Redis at all.
 
@@ -162,6 +162,7 @@ Lock ranks: the **order lock** (advisory, 1), then **offers** rows (2), **orders
 | Transaction | Locks, in order |
 |---|---|
 | Accept | offer → order → rider (key share, FK check on `orders.rider_id`) → rider |
+| `formBatch`, after an accept | the rider's open orders, in id order; nothing after |
 | Decline, timeout job | offer |
 | Reconciler `expireOverdueOffers` | several offers in one statement, nothing after |
 | Worker `createOffer` | order lock → new offer + order and rider (key share, FK checks on `offers`) → reads the order without locking |
@@ -171,7 +172,7 @@ Lock ranks: the **order lock** (advisory, 1), then **offers** rows (2), **orders
 | Payment webhook | `payment_events` row → order (`FOR UPDATE`) |
 
 A deadlock needs a cycle of waits. Every transaction takes locks in rising rank and never waits for a lower rank than one it holds, so a cycle could only form inside one rank:
-- No transaction holds two order locks, two order rows or two rider rows. Two accepts by a rider with capacity 2 meet only at the rider row, their last lock.
+- No transaction holds two order locks or two rider rows. Only `formBatch` holds two order rows. It takes them in id order, so two of them cannot wait for each other, and it asks for nothing else, so whoever it waits for never waits for it. Two accepts by a rider with capacity 2 meet only at the rider row, their last lock.
 - Only `expireOverdueOffers` holds several offer rows. Everyone else holds at most one offer and waits only for higher ranks after it. A worker's insert may wait for the reconciler, but the reconciler cannot see the uncommitted new offer, so it never waits back. One reconciler runs at a time.
 - **Foreign-key locks** can only wait for a FOR UPDATE. The only one is the webhook's, on an order row, and nothing takes FOR UPDATE on riders, so the key-share locks on riders never wait. The worker, an accept or a cancel may wait for the webhook at the order row, but the webhook touches neither the order lock nor offers, so it never waits for them. Two webhooks both take `payment_events` before the order.
 - Accept does not take the order lock. It does not need it: its guards are row locks, and only cancel and the worker take that lock, always first.
@@ -220,8 +221,9 @@ The first event is a full snapshot, so reconnecting always recovers (the stream 
 ETA = haversine distance × 1.3 road factor ÷ 20 km/h *(defaults)*, `estimateEtaMinutes` in `src/lib/eta.ts`, a pure function:
 - before pickup (READY with a rider): rider to restaurant, plus restaurant to customer. No preparation time is added: a rider is assigned only once the order is READY, so the food is waiting, and before that there is no rider and the ETA is `null`.
 - after pickup: rider to customer
+- in a batch, the other order's stops on the way count too (see "Batching")
 
-It is recomputed on every ping of the assigned rider, rounded up, and is at least 1 minute until DELIVERED. From a stale position it is still computed and marked `stale: true`; with no known position it is `null`. `GET /api/orders/:id` returns the same `rider` and `eta`.
+It is recomputed on every ping of the assigned rider, rounded up, and is at least 1 minute until DELIVERED. From a stale position it is still computed and marked `stale: true`; with no known position it is `null`. `GET /api/orders/:id` returns the same `rider` and `eta`, and `pickup`, the restaurant's position.
 
 ## Payments webhook
 
@@ -283,15 +285,50 @@ Every verified event is recorded and answered 200 `{"received", "duplicate", "re
 | Any other open order | | `NOT_LATE` |
 
 - Riders up to 8 km away get offers, so being far is normal at first. That is why `RIDER_FAR_AWAY` waits 5 minutes.
-- We do not store where a rider started. The expected trip before pickup is therefore the longest normal one, 8 km (about 31 min); after pickup it is restaurant to customer.
+- We do not store where a rider started. The expected trip before pickup is therefore the longest normal one, 8 km (about 31 min); after pickup it is restaurant to customer, through the stop in between for a batch.
 - A finished order has no reason (`null`). With Redis down only the time rule applies: a missing position is then our fault, not the rider's.
 - `GET /api/admin/delays` looks at open orders from the last 24 hours, the newest 1,000 at most. Older open orders were abandoned.
 
 ## Bonus features
 
-- **Batching.** A rider holding one order not yet picked up scores higher for another from the same restaurant, or one within 500 m, if the detour adds at most 30%. The capacity guard still applies. Batched orders share a `batch_id`.
+- **Batching.** Built: see the next section.
 - **Surge.** Ratio = waiting READY orders ÷ free riders within 3 km. Above 1.5, start at 5 km, allow a 50% detour and serve the oldest orders first. The 30 s offer window never changes.
 - **Rate limiting.** Built: see the next section.
+
+## Batching
+
+Two orders on one route. The rules are pure functions in `src/modules/dispatch/scoring.ts`.
+
+**When two orders fit** (`canBatch`). The rider carries exactly one order, it is not picked up yet, the restaurants are the same or at most 500 m apart, and nobody's food travels more than 30 % further than going straight there. All distances are **straight lines** (haversine), like the ETA: free, instant and checkable by hand, but blind to rivers and one-way streets.
+
+**The route** is always restaurant 1, restaurant 2, drop 1, drop 2. Order 1 is the one the rider accepted first, so the first customer never waits for the second drop. They lose nothing at the same restaurant. With two restaurants they lose at most 1 km (about 4 minutes), and never more than 30 %.
+
+**The 30 %, by example.** Asha lives 3 km north of the restaurant, Bala 1 km east of Asha. Asha's food travels 3 km either way: 0 %. Bala's travels 3 + 1 = 4 km instead of 3.16 km straight: 26.5 %, so they are batched. If Bala lived 1.4 km east it would be 4.4 km instead of 3.31 km: 32.9 %, so not. The limit is per customer, not for the rider's whole trip. Otherwise somebody 500 m from the restaurant could wait for a 3 km drop first.
+
+**Who is asked first** (`rankRiders`): riders for whom the order fits, then riders with no order, then riders who must finish something else first. In each group the nearest comes first. It only sorts. Nobody is removed and nothing waits for a possible batch, so an order that fits nobody gets its offer in the same search.
+
+**Final choice: free riders before busy ones, kept.** Before, a busy rider who was slightly nearer beat a free one, and the customer then waited for somebody else's delivery first. The rule was to keep the change only if it did not make READY to assigned or READY to delivered clearly worse. It made delivery much faster and left assignment the same. Medians of three simulator runs each (300 orders, 100 riders, README.md, "Batching: before and after"):
+
+| | Before | Free riders first, no batching | Free riders first and batching |
+|---|---|---|---|
+| READY to assigned, median | 1.2 s | 1.2 s | 1.2 s |
+| READY to delivered, median | 43.9 s | 26.7 s | 26.9 s |
+| km driven per order | 3.63 | 3.12 | 2.70 |
+
+So the faster delivery comes from the free riders, and batching itself saves distance (about 13 %), not time.
+
+**`batch_id`** is written by `formBatch` (`batch.ts`) just after the accept has committed, in a transaction of its own. The accept transaction did not change.
+- It locks the rider's open orders and checks the rules again, because the first order may have been picked up or cancelled during the 30 s of the offer. If the orders no longer fit, the new one is an ordinary second order.
+- A failure is logged and never fails the accept. A crash in between leaves two ordinary orders: assigned once, delivered, only without a `batch_id`.
+- Not inside the accept: that would add a second order row to the locks of the most critical transaction. Not when the offer is made: the rider may decline.
+
+**One of the two is cancelled.** The other stays with the rider and goes on alone. The cancelled stop leaves the route, so the ETA is at once that of a single order. `batch_id` stays on both as history. If the rider can take another order that fits, both get a new `batch_id`, so a batch is always exactly two orders.
+
+**ETA.** The rider's way through every stop still ahead, up to and including this customer. So the second ETA counts the first drop. Picked-up, delivered and cancelled stops drop out. An open stream hears about the batch from the accept and about the other order from its normal announcements, so a ping still costs no Postgres query. The 15 s heartbeat re-reads both.
+
+**Limits.**
+- Two orders on one rider that are *not* a batch: the second one's ETA still ignores the first.
+- The server does not force the route. A rider app that delivers in another order is not refused.
 
 ## Rate limiting
 
@@ -371,6 +408,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 - **Capacity without false alarms:** the server changes a rider's load at some moment between a request and its reply. An order is counted from the accept's reply until just before DELIVERED is sent, so the count is never above the true load, and going over capacity is always real.
 - **Late accepts:** `GET /api/riders/:id/offers` lists an offer only while `expires_at > now()` by the database clock. An unanswered offer that leaves the list has therefore expired by the server's own word, and an accept sent then must get 409. No client clock and no `OFFER_TTL_SECONDS` is involved.
 - **Connection resets:** a ping, an offer check and the final read of an order are sent once more after an `ECONNRESET`, because repeating them changes nothing. Creates, accepts, payments and status changes are never repeated. The report always shows every reset and when it happened. One answered on the retry does not fail the run; any other does.
+- **Real pickup points:** before the clock starts it places one test order per restaurant, reads `pickup` and cancels it. Two orders with one `batch_id` are collected together, then delivered in the order they were accepted.
 - **True ending:** an order whose create, payment or status change failed is "stuck". The run ends when every order is delivered or stuck, and the report names the request that failed.
 - **Older runs:** each run is a new city at a random place, out of the 8 km range of older orders and riders. Orders left without a rider are cancelled after the check.
 - **It found a weakness, now fixed:** `searchWaitingOrders` took the oldest waiting orders wherever they were, so 5 old orders with no rider in range stopped freed riders from waking newer ones. In a burst with 30 such orders, the p95 from READY to the first offer was 66 s before the fix (three runs) and 36 to 47 s after it (three runs).
@@ -385,7 +423,7 @@ One Render free web service, built from [`render.yaml`](render.yaml); setup step
 | One offer at a time | simple and fair | up to 30 s lost per silent rider | offer to several riders; the guards already allow it |
 | SSE hub and rate limits in memory | no Redis commands spent | announcements stay in one instance; a second one (a deploy) is caught up by the 15 s heartbeat re-read; rate limits are right for one server only | Redis pub/sub and shared counters |
 | BullMQ *(default)* | delayed jobs survive restarts | some idle Redis traffic | paid Redis |
-| Straight-line ETA | free, instant, checkable by hand | ignores roads and traffic | routing API |
+| Straight-line ETA and detour | free, instant, checkable by hand | ignores roads and traffic | routing API |
 | Free tiers | no cost | Render sleeps without a ping, Neon wakes slowly | paid plans |
 
 **Free-tier limits** (checked again 23 Dec 2026):

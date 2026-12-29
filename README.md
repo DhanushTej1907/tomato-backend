@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator).
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator), and [batching](#batching-before-and-after) of two orders on one route.
 
 ## Orders
 
@@ -95,7 +95,7 @@ It works without an API key. The model is `GEMINI_MODEL` (default `gemini-3.5-fl
 
 ## Load simulator
 
-`npm run simulate` ([scripts/simulator.ts](scripts/simulator.ts)) behaves like a small city, using only the public HTTP API and the signed payment webhook. Customers place and pay for orders at a steady rate and restaurants mark them READY. Riders ping every 5 s, ask for offers every 2 s, ignore 10 % of them and deliver the rest. At the end it reads every order back and compares it with what each request was told. It exits with code 1 if two accepts for one order succeeded, a rider went over capacity, an order's final `rider_id` is not the rider who got the 200, a live stream missed something, or any unexpected error came back. It also names the request that failed when orders could not be delivered, and always shows the number of 429 answers and connection resets. After a reset it repeats only a ping, an offer check or the final read of an order, once; never a create, accept, payment or status change.
+`npm run simulate` ([scripts/simulator.ts](scripts/simulator.ts)) behaves like a small city, using only the public HTTP API and the signed payment webhook. Customers place and pay for orders at a steady rate and restaurants mark them READY. Riders ping every 5 s, ask for offers every 2 s, ignore 10 % of them and deliver the rest, two on one route when they share a `batch_id`. At the end it reads every order back and compares it with what each request was told. It exits with code 1 if two accepts for one order succeeded, a rider went over capacity, an order's final `rider_id` is not the rider who got the 200, a live stream missed something, or any unexpected error came back. It also names the request that failed when orders could not be delivered, and always shows the number of 429 answers and connection resets. After a reset it repeats only a ping, an offer check or the final read of an order, once; never a create, accept, payment or status change.
 
 With the local server running (`npm run dev`) in another window:
 
@@ -138,7 +138,7 @@ How to read them:
 - **The 31 s p95 comes from the ignored offers.** An offer nobody answers blocks its order for the full 30 s before the next rider is asked; two in a row give about 62 s.
 - **Riders move at 30 × 20 km/h.** One order is about 3 km, or 3.9 km by road. At real speed 100 riders could not deliver 300 orders in minutes: even with nobody ever idle, 2 minutes would need 17.5 × real speed. The flag changes only the pretend riders. The server's ETA still assumes 20 km/h, so this does not test ETA accuracy.
 - **What this does not prove.** The server offers an order to one rider at a time, so riders rarely fight for one order here. The [race tests](#local-setup) attack that directly with parallel accepts; this shows that the rules hold under a realistic load.
-- The API does not tell a rider where a restaurant is, so the pretend riders drive to a made-up pickup point in the same area.
+- In these runs the pretend riders drove to a made-up pickup point in the same area. Since batching was added they drive to the real restaurant (`pickup` on `GET /api/orders/:id`).
 
 **Burst (stress test).** 300 orders in 5 s for 100 riders who can carry 200 at a time, so about 100 orders must wait for a delivery (`--orders 300 --duration 5 --limit 300 --count-redis`, same server settings). On a database with no old orders, two runs gave a READY to first offer p95 of 42.0 s and 37.3 s.
 
@@ -166,6 +166,30 @@ The same burst with 30 old READY orders that no rider can reach, three runs befo
 - "READY to assigned" also depends on how many offers the riders happen to ignore, which is random in each run.
 - Old orders still cost something: they keep their own retry every 30 s, and while any exist, each delivery or accept reads the rider's position (2 Redis commands).
 - A steady run (300 orders in 2 minutes) after the fix, with the 30 old orders still there: median 1.1 s and p95 2.0 s to the first offer, the same as the runs above, with no errors.
+
+### Batching: before and after
+
+A rider on the way to a restaurant gets a second order from there, or from within 500 m, if nobody's food travels more than 30 % further. The rules are in [ARCHITECTURE.md](ARCHITECTURE.md), "Batching". The same change also asks riders with no order before riders who are busy with an order that does not fit, so that step was measured on its own too.
+
+Nine runs on 29 Dec 2026, on the same laptop, with the versions taking turns. Every run: 300 orders, 100 riders, 20 customers, 120 s, speed 30, the server settings above, an empty database and an empty Redis.
+
+| | Run | Before | Free riders first, no batching | Free riders first and batching |
+|---|---|---|---|---|
+| Orders batched, of 300 | 1 / 2 / 3 | 0 / 0 / 0 | 0 / 0 / 0 | **100 / 102 / 100** |
+| Km driven per delivered order | 1 / 2 / 3 | 3.63 / 3.72 / 3.61 | 3.20 / 3.12 / 3.08 | **2.70 / 2.82 / 2.62** |
+| READY to assigned, median | 1 / 2 / 3 | 1.2 / 1.2 / 1.1 s | 1.2 / 1.1 / 1.3 s | 1.2 / 1.2 / 1.1 s |
+| READY to assigned, p95 | 1 / 2 / 3 | 31.2 / 31.2 / 31.2 s | 31.3 / 31.8 / 31.6 s | 31.4 / 31.3 / 31.7 s |
+| READY to delivered, median | 1 / 2 / 3 | 43.2 / 48.5 / 43.9 s | **26.7 / 26.4 / 26.9 s** | 27.3 / 26.9 / 26.0 s |
+| READY to delivered, p95 | 1 / 2 / 3 | 83.9 / 81.2 / 85.8 s | **59.7 / 60.0 / 59.2 s** | 56.7 / 57.1 / 59.5 s |
+| Delivered in the end | 1 / 2 / 3 | 300 / 300 / 300 | 300 / 300 / 299 | 300 / 300 / 300 |
+| Double assignments, breaches, 429s, errors | all | 0 | 0 | 0 |
+
+- **Batching saves distance, not time.** Riders drive about 13 % less than with free riders first alone. The delivery times are the same within the normal spread between runs.
+- **The faster delivery comes from asking free riders first.** Before, a busy rider who was slightly nearer got the order and finished another delivery first.
+- **Time to assign did not change.** An order never waits for a possible batch. The 31 s p95 is still the ignored offers.
+- The 299: an order still on its way when the 240 s limit ended the run.
+- Km are straight lines and include the way to the restaurant. The simulator collects two orders together only when the server marks them as a batch. "Before" therefore has none, although a clever rider might sometimes have done so.
+- There were enough free riders in these runs. With far fewer, asking them first can help less. That was not measured.
 
 **Redis use.** A steady run with `--count-redis` before this fix, with no old orders, sent 15,452 commands: 9,618 for location pings and about 19 per order for dispatch. That is 3.1 % of Upstash's free 500,000 a month, so about 32 such runs a month and nothing else. Counting also the commands that BullMQ's scripts run inside Redis, it is 51,143 (10.2 %, about 9 runs).
 
@@ -310,3 +334,4 @@ The payment webhook and `/health` have no limit. An open live stream counts as o
 | Freed riders wake orders near them | Wrote the failing tests first (5 far old orders and 1 near new one: all 5 searches went to the far ones), then the fix: `searchWaitingOrders` takes the rider, reads their position and filters by distance in Postgres before the limit, for deliveries, cancels and accepts; 10 new tests, including a missing position and Redis down. The typecheck caught a wrong log call in the first version. Measured 3 bursts before and 3 after | Approved the fix after seeing the simulator's numbers; required a failing test first, the radius from the existing setting, the same change in every caller, no change to the accept transaction, tables or offer rules, and all six results shown |
 | Rate limiting and simulator fixes | Wrote the in-memory limiter, the client IP rule and their tests; found that `trustProxy: true` let a caller fake their IP, and checked on the live site that Cloudflare refuses a faked `CF-Connecting-IP`. Fixed the simulator's false "all orders delivered" and added the counted retry after a connection reset. Broke the per-user key and the webhook exemption on purpose to see a test fail | Set the requirements (per user, in memory, webhook and `/health` exempt, normal riders never limited, resets never hidden). Chose an own counter over a library so old entries are really deleted, and kept the existing limits. Allowed one retry only for pings, offer checks and final reads |
 | AI support and delay reasons | Wrote `POST /api/support/ask` (Gemini words the reply around blanks, our code fills in the facts, a guard refuses any fact the AI wrote itself, a template answers when the AI cannot), `classifyDelay`, `GET /api/admin/delays` and 71 tests with a fake AI; compared models and Google APIs with 12 real requests and found that only `gemini-3.8-flash` gave the 503s; checked Google's current docs and found that the SDK's default retries and follow-up requests would have used quota uncounted | Asked for the guard to cover ETA and delay reason too, a daily limit for the whole server, minimal data to Gemini and at most 5 real requests; read and approved the plan; corrected `RIDER_FAR_AWAY`, which would have called every rider 4 km away late the moment they accepted; doubted that the 503s were just a busy Google, tried `gemini-3.5-flash-lite` and asked for the comparison |
+| Batching | Wrote the scoring functions, `formBatch` after the accept, the batch ETA for tracking and support, `pickup` and `batch_id` on the order, the simulator changes and 30 tests. A failing test showed that one of its own examples was a 31.6 % detour and that another test passed for the wrong reason; fixed both. Removed the row lock on purpose to see a test fail. Measured three versions, three runs each | Set the rules before the plan: accept transaction unchanged, 30 % limit with an example, no waiting for a batch, first customer protected, cancel behaviour, honest before and after numbers. Approved writing `batch_id` after the accept and asking free riders first, on condition that the runs show no clear loss |

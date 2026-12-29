@@ -19,6 +19,8 @@ export interface OrderRecord {
 export interface FinalOrder {
   status: string;
   riderId: string | null;
+  /** The same on both orders of a batch. */
+  batchId?: string | null;
 }
 
 export interface FinalCheck {

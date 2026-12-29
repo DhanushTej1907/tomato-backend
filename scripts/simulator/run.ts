@@ -58,6 +58,8 @@ export interface SimulationResult {
   offersIgnored: number;
   lateAcceptsRefused: number;
   offersFromOlderRuns: number;
+  kmDriven: number;
+  batchesDriven: number;
   /** Unassigned orders cancelled after the check, so they do not disturb the next run. */
   cancelledAfterwards: number;
 }
@@ -86,6 +88,8 @@ export async function runSimulation(
   const centre: Point = { lat: 8 + Math.random() * 22, lng: 70 + Math.random() * 18 };
   const actors = await createActors(api, options, centre);
   log(`City centre ${centre.lat.toFixed(3)}, ${centre.lng.toFixed(3)}: ${actors.riders.length} riders, ${actors.restaurants.length} restaurants, ${actors.customers.length} customers`);
+
+  const pickups = await findPickups(api, actors);
 
   const finished = new AbortController();
   const timeLimit = new AbortController();
@@ -116,14 +120,13 @@ export async function runSimulation(
     offersFromOlderRuns: 0,
     offersIgnored: 0,
     lateAcceptsRefused: 0,
+    kmDriven: 0,
+    batchesDriven: 0,
   };
   const riders: Rider[] = actors.riders.map(({ id, token }) => {
     const home = randomPointNear(centre, CITY_RADIUS_KM);
-    return { id, token, leg: { from: home, to: home, startMs: 0, endMs: 0 }, toDeliver: [], driving: null, ignored: new Map() };
+    return { id, token, leg: { from: home, to: home, startMs: 0, endMs: 0 }, toDeliver: [], batchedWithPrevious: new Set(), pickedUp: new Set(), driving: null, ignored: new Map() };
   });
-  // The API does not tell anyone where a restaurant is, only that it is within 2 km of the
-  // centre. So the riders drive to a pickup point we choose inside the same circle.
-  const pickups = actors.restaurants.map(() => randomPointNear(centre, CITY_RADIUS_KM));
 
   const work: Promise<void>[] = [];
   riders.forEach((rider, i) => {
@@ -213,7 +216,7 @@ export async function runSimulation(
 
     await forEachOf([...ledger.orders.keys()], async (orderId) => {
       const reply = await api.callRetryingReset('read order', 'GET', `/api/orders/${orderId}`, { token: customerTokens.get(orderId)! });
-      finalOrders.set(orderId, succeeded(reply) ? { status: reply.body.status, riderId: reply.body.rider_id } : null);
+      finalOrders.set(orderId, succeeded(reply) ? { status: reply.body.status, riderId: reply.body.rider_id, batchId: reply.body.batch_id } : null);
     });
     finalCheck = ledger.checkFinal(finalOrders);
 
@@ -249,6 +252,8 @@ export async function runSimulation(
     offersIgnored: world.offersIgnored,
     lateAcceptsRefused: world.lateAcceptsRefused,
     offersFromOlderRuns: world.offersFromOlderRuns,
+    kmDriven: world.kmDriven,
+    batchesDriven: world.batchesDriven,
     cancelledAfterwards,
   };
 }
@@ -261,6 +266,29 @@ async function createActors(api: Api, options: SimulationOptions, near: Point): 
   if (reply.status === 404) throw new Error('POST /api/eval/actors answered 404: start the server with EVAL_ENABLED=true');
   if (!succeeded(reply)) throw new Error(`POST /api/eval/actors failed: ${reply.status} ${reply.code}`);
   return reply.body;
+}
+
+/**
+ * Where the restaurants really are. Only an order says so (`pickup`), so place one test order at
+ * each restaurant, read it and cancel it. This happens before the clock starts.
+ */
+async function findPickups(api: Api, actors: Actors): Promise<Point[]> {
+  const { token } = actors.customers[0]!;
+  return Promise.all(
+    actors.restaurants.map(async (restaurant) => {
+      const created = await api.call('test order', 'POST', '/api/orders', {
+        token,
+        headers: { 'idempotency-key': randomUUID() },
+        body: { restaurant_id: restaurant.id },
+      });
+      if (!succeeded(created)) throw new Error(`could not place a test order: ${created.status} ${created.code}`);
+      const path = `/api/orders/${created.body.id}`;
+      const read = await api.call('test order', 'GET', path, { token });
+      await api.call('test order', 'POST', `${path}/status`, { token, body: { status: 'CANCELLED' } });
+      if (!read.body?.pickup) throw new Error('GET /api/orders/:id gives no pickup point: the server runs an older version');
+      return read.body.pickup;
+    }),
+  );
 }
 
 /** Plays the payment provider, like scripts/pay.ts. */

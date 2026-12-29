@@ -78,6 +78,13 @@ export function formatReport(result: SimulationResult): string[] {
   };
   timing('READY to first offer seen', times((order) => order.firstOfferSeenAtMs));
   timing('READY to assigned', times((order) => order.acceptedAtMs));
+  timing('READY to delivered', times((order) => order.deliveredAtMs));
+
+  title('Batching (straight-line km, the way to the restaurant included)');
+  const batchIds = [...result.finalOrders.values()].flatMap((order) => (order?.batchId ? [order.batchId] : []));
+  row('orders with a batch_id', `${batchIds.length} (${new Set(batchIds).size} batches, ${result.batchesDriven} collected on one trip)`);
+  const deliveredCount = orders.length - open.length;
+  row('km driven per delivered order', deliveredCount === 0 ? 'none' : (result.kmDriven / deliveredCount).toFixed(2));
 
   title('Safety');
   row('double assignments', ledger.doubleAssignments().length);
