@@ -3,7 +3,7 @@
 Backend for a food-delivery app: orders, payments, rider locations, dispatch of each ready order to the nearest free rider, and live tracking.
 Node.js 24, TypeScript, Fastify, Postgres and Redis. The design is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), the graders' `POST /api/eval/actors`, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator), and [batching](#batching-before-and-after) of two orders on one route.
+> Work in progress: so far there is the server skeleton (health check, API docs, error format), the database schema, login with roles (JWT), `POST /api/eval/actors` for automated tests, idempotent order creation and reading (`POST /api/orders`, `GET /api/orders/:id`), the order state machine (`POST /api/orders/:id/status`), the signed payment webhook (`POST /api/payments/webhook`), rider location pings (`POST /api/riders/:id/location`), dispatch with race-safe offer acceptance, live tracking with ETA (`GET /api/orders/:id/track`), [AI support](#ai-support) with delay reasons, [rate limits](#rate-limits), and a load simulator with [measured results](#load-simulator), [batching](#batching-before-and-after) of two orders on one route, and the endpoints a [website](#for-the-website) needs.
 
 ## Orders
 
@@ -247,7 +247,16 @@ In http://localhost:3000/docs:
 
 Tokens last `JWT_EXPIRES_IN` (default 7 days).
 
-**Test actors for graders.** `POST /api/eval/actors` creates riders, restaurants and customers in bulk and returns a token for each. It needs no token, and it exists only when `EVAL_ENABLED=true`; otherwise it answers 404. Example body: `{"riders": 100, "restaurants": 5, "customers": 20, "near": {"lat": 12.97, "lng": 77.59}, "rider_capacity": 2}`. At most 500 riders, 200 restaurants and 500 customers per call.
+**Test actors.** `POST /api/eval/actors` creates riders, restaurants and customers in bulk and returns a token for each. It needs no token, and it exists only when `EVAL_ENABLED=true`; otherwise it answers 404. If the server sets `EVAL_KEY`, send the same value in an `X-Eval-Key` header, or the answer is 401. `npm run smoke` and `npm run simulate` read `EVAL_KEY` from `.env` and send it. Example body: `{"riders": 100, "restaurants": 5, "customers": 20, "near": {"lat": 12.97, "lng": 77.59}, "rider_capacity": 2}`. At most 500 riders, 200 restaurants and 500 customers per call.
+
+## For the website
+
+- **CORS.** Pages on the addresses in `CORS_ORIGINS` may call the API from a browser. Default: `http://localhost:5173` and `http://localhost:4173`.
+- **Lists.** `GET /api/orders?status=READY,PICKED_UP&limit=50&offset=0` shows your own orders (an admin sees all except demos). `GET /api/restaurants` shows where to order.
+- **Offer details.** `GET /api/riders/:id/offers?details=true` adds `expires_in_ms` for a countdown, the restaurant and both stops.
+- **Demo** (only with `DEMO_ENABLED=true`). `POST /api/demo/session` needs no login and returns the tokens of a new customer, restaurant and rider, for 30 minutes. `POST /api/demo/pay` with `{"order_id"}` pays the customer's own order with a pretend payment. At most 5 demos per hour from one address and 40 a day for the whole server; then the answer is 429 `DEMO_LIMIT_REACHED`.
+
+How it works and why: [ARCHITECTURE.md](ARCHITECTURE.md), "The website's needs" and "Demo".
 
 ## Scripts
 
@@ -296,7 +305,7 @@ Every error has the same shape, whatever went wrong:
 | 404 | Not found (`NOT_FOUND`, `ORDER_NOT_FOUND`, `RESTAURANT_NOT_FOUND`) |
 | 409 | Conflict with the current state (`INVALID_TRANSITION`, `PAYMENT_PENDING`) |
 | 422 | Idempotency key reused with a different body (`IDEMPOTENCY_KEY_REUSED`) |
-| 429 | Too many requests in one minute (`RATE_LIMITED`): wait `details.retry_after` seconds, also in the `Retry-After` header. See [Rate limits](#rate-limits) |
+| 429 | Too many requests in one minute (`RATE_LIMITED`): wait `details.retry_after` seconds, also in the `Retry-After` header. See [Rate limits](#rate-limits). No new demo for now (`DEMO_LIMIT_REACHED`) |
 | 500 | Unexpected error (`INTERNAL_ERROR`): no internal details are returned |
 
 ## Rate limits
@@ -335,3 +344,4 @@ The payment webhook and `/health` have no limit. An open live stream counts as o
 | Rate limiting and simulator fixes | Wrote the in-memory limiter, the client IP rule and their tests; found that `trustProxy: true` let a caller fake their IP, and checked on the live site that Cloudflare refuses a faked `CF-Connecting-IP`. Fixed the simulator's false "all orders delivered" and added the counted retry after a connection reset. Broke the per-user key and the webhook exemption on purpose to see a test fail | Set the requirements (per user, in memory, webhook and `/health` exempt, normal riders never limited, resets never hidden). Chose an own counter over a library so old entries are really deleted, and kept the existing limits. Allowed one retry only for pings, offer checks and final reads |
 | AI support and delay reasons | Wrote `POST /api/support/ask` (Gemini words the reply around blanks, our code fills in the facts, a guard refuses any fact the AI wrote itself, a template answers when the AI cannot), `classifyDelay`, `GET /api/admin/delays` and 71 tests with a fake AI; compared models and Google APIs with 12 real requests and found that only `gemini-3.8-flash` gave the 503s; checked Google's current docs and found that the SDK's default retries and follow-up requests would have used quota uncounted | Asked for the guard to cover ETA and delay reason too, a daily limit for the whole server, minimal data to Gemini and at most 5 real requests; read and approved the plan; corrected `RIDER_FAR_AWAY`, which would have called every rider 4 km away late the moment they accepted; doubted that the 503s were just a busy Google, tried `gemini-3.5-flash-lite` and asked for the comparison |
 | Batching | Wrote the scoring functions, `formBatch` after the accept, the batch ETA for tracking and support, `pickup` and `batch_id` on the order, the simulator changes and 30 tests. A failing test showed that one of its own examples was a 31.6 % detour and that another test passed for the wrong reason; fixed both. Removed the row lock on purpose to see a test fail. Measured three versions, three runs each | Set the rules before the plan: accept transaction unchanged, 30 % limit with an example, no waiting for a batch, first customer protected, cancel behaviour, honest before and after numbers. Approved writing `batch_id` after the accept and asking free riders first, on condition that the runs show no clear loss |
+| Backend for the website | Listed the calls each page needs, then wrote CORS, `GET /api/orders`, `GET /api/restaurants`, offer details, the demo session and payment, `EVAL_KEY` and their tests. Found that the public admin login would have shown visitors each other's demos, and that the open eval endpoint got around the demo limits. Played a whole demo in a real browser from another address, checked that a third address is blocked, ran the simulator twice (300 orders, also with 1 customer) and counted the Redis commands of one demo (84) | Set the rules: no secret in the browser, the same payment code as the webhook, demos kept apart, accept code and rate limits unchanged. Approved the plan and the `@fastify/cors` package. Asked for `EVAL_KEY`, 80 of 100 AI requests for demos and the `DEMO_LIMIT_REACHED` code |

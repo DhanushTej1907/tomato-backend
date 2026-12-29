@@ -37,9 +37,11 @@ HTTP handlers validate, write to Postgres and enqueue. The worker finds the near
 
 Unknown email and wrong password get the same 401 `INVALID_CREDENTIALS`, and an unknown email is still compared against a dummy hash, so neither the answer nor its timing reveals which emails exist.
 
-**Trade-off:** tokens are not looked up per request, so a token stays valid until it expires even if its user is removed. Fine for this contest; a larger system would add short expiry plus refresh tokens, or a revocation list.
+**Trade-off:** tokens are not looked up per request, so a token stays valid until it expires even if its user is removed. Fine at this size; a larger system would add short expiry plus refresh tokens, or a revocation list.
 
 **Test actors.** `POST /api/eval/actors` (only when `EVAL_ENABLED=true`, otherwise the route does not exist and answers 404) creates new password-less users in one transaction with one multi-row INSERT per table, and returns 200 with a token each. It never creates an admin and never touches existing users. Restaurants are placed at random within 2 km of `near`. After the commit, every rider gets a random starting position within 2 km of `near`, in one Redis pipeline, so they can get offers for 60 s before their first ping. If that Redis write fails, the error is logged and the actors are still returned: they exist, and each rider appears with their first ping. `near.lat` must be within ±85.05° (the Redis GEO limit, see "Rider locations"). Returned ids: rider id, restaurant id, and user id for customers.
+
+**`EVAL_KEY`.** Without it anyone could create 500 riders per call and so walk around the demo limits below. When it is set, the endpoint needs the same value in `X-Eval-Key`, otherwise 401. Both values are hashed (SHA-256) and compared with `timingSafeEqual`, so neither the key nor its length can be found by timing. Empty means open, for local use.
 
 ## Order lifecycle
 
@@ -187,7 +189,7 @@ They get 409 `OFFER_EXPIRED` and the order is untouched, even if the timeout job
 
 `src/modules/riders/location.ts` is the whole store; `POST /api/riders/:id/location` and eval write through it, and dispatch and tracking read through it.
 
-**A ping** (`{"lat", "lng"}`, or the aliases `latitude`/`longitude`, since the brief gives no body) is checked, then sent as one pipeline: `GEOADD riders:geo` and `ZADD riders:seen <time in ms>`. That is **one round trip but two Redis commands**, and Upstash bills commands: 100 riders pinging every 5 s is 40 commands a second, 4,800 for a 2-minute grading run. Postgres is not touched: the signed token already proves the rider id. A new position replaces the old one, so memory stays flat at one entry per rider. The answer is 202 `{"received": true}`.
+**A ping** (`{"lat", "lng"}`, or the aliases `latitude`/`longitude`, since the brief gives no body) is checked, then sent as one pipeline: `GEOADD riders:geo` and `ZADD riders:seen <time in ms>`. That is **one round trip but two Redis commands**, and Upstash bills commands: 100 riders pinging every 5 s is 40 commands a second, 4,800 for a 2-minute load test. Postgres is not touched: the signed token already proves the rider id. A new position replaces the old one, so memory stays flat at one entry per rider. The answer is 202 `{"received": true}`.
 
 - **Pipeline, not MULTI.** A pipeline only batches the round trip; it is not atomic. If `GEOADD` lands and `ZADD` fails, the rider has a new position with an old time, so searches treat them as offline until the next ping. That is the safe direction, so a transaction is not worth it.
 - **Latitude limit.** Redis GEO cannot store latitudes beyond ±85.05112878, so the schema refuses them with 400 instead of letting Redis fail.
@@ -216,7 +218,7 @@ The first event is a full snapshot, so reconnecting always recovers (the stream 
 - **No lost update.** A new stream (1) joins the hub, (2) reads the order from Postgres, (3) watches the rider, (4) reads the position from Redis, (5) sends the snapshot, then replays what arrived since step 1. Merging is forward-only: a status only moves to a later one (CANCELLED and DELIVERED are both final), a rider once set is never replaced, and a position is replaced only by a newer ping. So news already in the snapshot sends nothing, and late or out-of-order news can never undo newer news.
 - **Heartbeat re-read.** The bus is per process, and during a Render deploy two servers run for a while, so a change made on the other one is never announced here. Each tick re-reads every watched order (one query) and every watched rider's position (one pipeline, 2 commands), sends what was missed (also a position that has just gone stale), then the heartbeat. A failed read is logged, the heartbeat still goes out, and the next tick retries; overlapping ticks are skipped. With no stream open there are no ticks, so Neon and Upstash can sleep.
 - **Location.** `rider` is shown only while assigned (READY with a rider, or PICKED_UP), never after delivery or cancellation, although `rider_id` stays on the order. `location_status` is `LIVE`, `STALE` (last ping 60 s old or more: last known position with its time), `UNKNOWN` (nothing stored) or `UNAVAILABLE` (Redis unreachable; status still flows).
-- **Connections.** Headers `text/event-stream`, `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` stop proxies buffering. `reply.hijack()` makes Fastify skip headers set on the reply, so those (`x-request-id`, CORS if ever added) are copied in. The disconnect listener is attached before the snapshot load, so a client who leaves mid-load leaves nothing in the hub. A failed snapshot load closes the stream cleanly; the browser reconnects. A client with more than 64 KB unread is disconnected. On shutdown `preClose` ends every stream.
+- **Connections.** Headers `text/event-stream`, `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` stop proxies buffering. `reply.hijack()` makes Fastify skip headers set on the reply, so those (`x-request-id` and the CORS headers) are copied in. The disconnect listener is attached before the snapshot load, so a client who leaves mid-load leaves nothing in the hub. A failed snapshot load closes the stream cleanly; the browser reconnects. A client with more than 64 KB unread is disconnected. On shutdown `preClose` ends every stream.
 
 ETA = haversine distance × 1.3 road factor ÷ 20 km/h *(defaults)*, `estimateEtaMinutes` in `src/lib/eta.ts`, a pure function:
 - before pickup (READY with a rider): rider to restaurant, plus restaurant to customer. No preparation time is added: a rider is assigned only once the order is READY, so the food is waiting, and before that there is no rider and the ETA is `null`.
@@ -268,7 +270,7 @@ Every verified event is recorded and answered 200 `{"received", "duplicate", "re
 - **Model.** `gemini-3.5-flash-lite` *(default)*. On 29 Dec 2026 `gemini-3.8-flash` answered 503 `UNAVAILABLE` ("high demand") to every free-tier request, six out of six, with `interactions` and with a plain `generateContent`. The lite model answered all of ours, with both.
 - **When Google fails** we log the HTTP status, Google's error code (such as `service_unavailable`) and the model, never the message, the key or the question.
 - **Known limit.** The guard uses word lists, and no list holds every wording. That is why each AI answer must contain the real status sentence. The guard refuses too much rather than too little.
-- **One user can use up the day's AI answers.** The others then get the template, which is still correct.
+- **Users can use up the day's AI answers.** The others then get the template, which is still correct. Website demos have a counter of their own as well (`support:ai:demo:<day>`): all demos together get at most `DEMO_AI_DAILY_REQUESTS` (80) of the 100. A refused demo request does not touch the main counter.
 
 ### Delay reasons
 
@@ -350,6 +352,37 @@ So the faster delivery comes from the free riders, and batching itself saves dis
 - **One server only.** Two servers would each count on their own, so a caller could send up to twice the limit; this happens for a moment during a deploy. A restart starts every count again. More servers would need shared counters in Redis.
 - **Known limit of fixed windows.** A caller can send a full minute's requests just before a window ends and again just after. That is fine for stopping floods.
 
+## The website's needs
+
+**CORS** (`@fastify/cors` in `app.ts`). A page on another address may read our answers only if the server allows that address. `CORS_ORIGINS` lists them; `*`, a path or a final `/` stops the server at startup. No cookies are used. It runs before the rate limiter, so a page can read a 429, and the browser's `OPTIONS` questions use up nobody's limit. CORS protects nothing by itself (curl ignores it): tokens do. The tracking stream needs no extra code, because `startSse` copies the headers.
+
+**Reads.** `GET /api/orders` is one endpoint for all roles; `visibleTo()` is `canViewOrder()` as a WHERE condition. Pages use `limit` and `offset`: simple, but an order created while somebody pages can move one entry to the next page. `GET /api/riders/:id/offers` keeps the exact shape of the brief; `?details=true` adds the time left (by the database clock), the restaurant and both stops.
+
+## Demo
+
+`src/modules/demo`, only when `DEMO_ENABLED=true`; otherwise its routes answer 404.
+
+**Who plays the restaurant and the rider?** The visitor's own browser. `POST /api/demo/session` creates a customer, a restaurant and a rider for one visitor and returns their tokens. The page then calls the normal endpoints for all three. So a demo runs the real code, stops when the tab closes, and needs no robot on the server.
+
+**Demo payment.** `POST /api/demo/pay` takes only an order id, and the order must be the customer's own. The server writes the payment event with the total from the database, signs it, and hands it to `receiveWebhook()`, the same function the webhook route calls. The secret never leaves the server. The event id is `demo_<order id>`, so a second click is a repeated event and changes nothing.
+
+**Demos stay apart.** `demo_session_id` is set on the demo's restaurant and rider and is null for everybody else. The search for riders (`pickCandidates`, and `ordersNeedingSearch` for a freed rider) only pairs equal values, null with null (`IS NOT DISTINCT FROM`). This happens before an offer exists; the accept transaction and the unique indexes did not change. Distance alone would not be enough: all demos are in the middle of the same city. The public admin login does not list demo orders, nor count them as delays.
+
+**Limits.** Over a session limit the answer is 429 `DEMO_LIMIT_REACHED`, and the website shows a recorded demo.
+
+| Limit | Default (env) | Counted in |
+|---|---|---|
+| Demos per 24 h, whole server | 40 (`DEMO_SESSIONS_PER_DAY`) | Postgres, under an advisory lock, so it is exact and survives a restart |
+| Demos per hour and IP address | 5 (`DEMO_SESSIONS_PER_IP_HOUR`) | memory |
+| Life of the tokens | 30 min (`DEMO_SESSION_MINUTES`) | the token |
+| AI requests per day, all demos | 80 of 100 (`DEMO_AI_DAILY_REQUESTS`) | Redis |
+
+**Redis cost, measured** on a local Redis on 29 Dec 2026: one demo of about a minute, from start until dispatch was idle again, sent 84 commands, or 230 counting those that BullMQ's scripts run inside Redis. The AI question was answered by the template; with the AI each request to Gemini adds 2. Forty demos on every day of a month are therefore about 101,000 to 276,000 of Upstash's 500,000.
+
+**Clean-up.** A READY order without a rider is searched for every 30 s. When a demo has ended nobody can take it, so it is cancelled through `changeOrderStatus`: once shortly after the demo ends, and when the next demo starts (a restart loses the first timer). There is no repeating timer, so Neon can sleep. Demo rows are not deleted.
+
+**Known limit.** The limits stop normal visitors from using up the free plans. They do not stop somebody who writes a script with the public test logins or with a demo's tokens; only the rate limits do that.
+
 ## Data model
 
 Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is integer paise. The schema is `src/db/schema.ts`; the SQL is in `drizzle/`.
@@ -357,8 +390,8 @@ Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is
 | Table | Main columns | Protection |
 |---|---|---|
 | users | role, name, email, password_hash, read_only | unique email |
-| restaurants | owner_user_id, name, lat, lng, avg_prep_min | |
-| riders | user_id, capacity, active_load, status | `CHECK (active_load BETWEEN 0 AND capacity)`, `CHECK (capacity >= 1)`, one rider row per user |
+| restaurants | owner_user_id, name, lat, lng, avg_prep_min, demo_session_id | |
+| riders | user_id, capacity, active_load, status, demo_session_id | `CHECK (active_load BETWEEN 0 AND capacity)`, `CHECK (capacity >= 1)`, one rider row per user |
 | orders | customer_id, restaurant_id, status, items, total_paise, payment_status, rider_id, batch_id, drop_lat, drop_lng, idempotency_key, request_hash, time of each status | UNIQUE (customer_id, idempotency_key), `CHECK (total_paise >= 0)`; indexes on status and rider_id |
 | order_events | order_id, from_status, to_status, actor_role, actor_id, meta | append only; index on order_id |
 | offers | order_id, rider_id, status, round, expires_at, responded_at | three partial unique indexes |
@@ -367,24 +400,28 @@ Every table has a UUID `id` (except `payment_events`) and `created_at`. Money is
 
 Enums, which Postgres enforces: `user_role` customer, restaurant, rider, admin. `order_status` PLACED, ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED. `offer_status` PENDING, ACCEPTED, DECLINED, EXPIRED, CANCELLED. `payment_status` PENDING, PAID, REFUND_PENDING. `rider_status` ACTIVE, INACTIVE. `order_events.actor_role` is plain text, so it can also be `system` or `payment`.
 
-Redis keys: `riders:geo`, `riders:seen`, `bull:dispatch:*`, `support:ai:<day>`.
+Redis keys: `riders:geo`, `riders:seen`, `bull:dispatch:*`, `support:ai:<day>`, `support:ai:demo:<day>`.
 
 ## API
 
 | Route | Who |
 |---|---|
 | `POST /api/orders` | customer |
+| `GET /api/orders` (extra) | any login: a customer's, restaurant's or rider's own; an admin all except demos |
+| `GET /api/restaurants` (extra) | any login |
 | `GET /api/orders/:id` | its customer, restaurant, rider; admin |
 | `POST /api/orders/:id/status` | depends on the transition |
 | `GET /api/orders/:id/track` | its customer, restaurant, rider; admin |
 | `POST /api/riders/:id/location` | that rider |
-| `GET /api/riders/:id/offers` | that rider |
+| `GET /api/riders/:id/offers`, more with `?details=true` | that rider |
 | `POST /api/riders/:id/offers/:offerId/accept` | that rider |
 | `POST /api/riders/:id/offers/:offerId/decline` (extra) | that rider |
 | `POST /api/payments/webhook` | signed provider |
 | `POST /api/support/ask` | customer, admin |
 | `GET /api/admin/delays` (extra) | admin |
-| `POST /api/eval/actors` | graders, only when `EVAL_ENABLED=true` |
+| `POST /api/eval/actors` | automated tests, only when `EVAL_ENABLED=true`; needs `X-Eval-Key` if `EVAL_KEY` is set |
+| `POST /api/demo/session` (extra) | anyone, only when `DEMO_ENABLED=true` |
+| `POST /api/demo/pay` (extra) | customer, own order, only when `DEMO_ENABLED=true` |
 | `POST /api/auth/login` (extra) | anyone |
 | `GET /api/auth/me` (extra) | any valid token |
 | `GET /health`, `GET /docs` | public |

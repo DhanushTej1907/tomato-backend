@@ -64,7 +64,7 @@ Render builds from GitHub, so `render.yaml` must be on GitHub first. Commit and 
 2. Click **New**, then **Blueprint**.
 3. Connect the GitHub account if asked, and pick this repository and the `main` branch.
 4. Render reads `render.yaml` and shows one web service, `tomato-backend`, on the **Free** plan.
-5. It asks for the four values marked `sync: false`. Paste them here and nowhere else:
+5. It asks for the five values marked `sync: false`. Paste them here and nowhere else:
 
    | Key | Value |
    |---|---|
@@ -72,8 +72,15 @@ Render builds from GitHub, so `render.yaml` must be on GitHub first. Commit and 
    | `REDIS_URL` | the Upstash `rediss://` URL from step 2 |
    | `PAYMENT_WEBHOOK_SECRET` | the secret in `docs/BRIEF.md`, "Test hooks" |
    | `GEMINI_API_KEY` | your key from https://aistudio.google.com/apikey |
+   | `EVAL_KEY` | a long random text that only you know, see below |
 
-   If the service already exists, Render does not ask again: open it, click **Environment**, add `GEMINI_API_KEY` and save. Without it the site works, and support answers come from the template.
+   If the service already exists, Render does not ask again: open it, click **Environment**, add `GEMINI_API_KEY` and `EVAL_KEY` and save. Without the first the site works, and support answers come from the template.
+
+   **`EVAL_KEY`** closes `POST /api/eval/actors` to strangers. **Without it anyone can create test riders and use up the free limits.** Make one (16 characters or more) in PowerShell, and put the same value in your own `.env`, so that `npm run smoke` and `npm run simulate` can send it:
+
+   ```powershell
+   node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
+   ```
 
 6. Click **Apply** (or **Deploy Blueprint**). The first build takes a few minutes.
 
@@ -83,7 +90,9 @@ Render sets the rest from `render.yaml`:
 |---|---|---|
 | `NODE_ENV` | `production` | |
 | `LOG_LEVEL` | `info` | |
-| `EVAL_ENABLED` | `true` | the graders call `POST /api/eval/actors` |
+| `EVAL_ENABLED` | `true` | the smoke test and the simulator call `POST /api/eval/actors` |
+| `DEMO_ENABLED` | `true` | the website's demo and demo payment |
+| `CORS_ORIGINS` | the two local addresses | websites that may call the API from a browser; add the website's address here once it exists |
 | `JWT_EXPIRES_IN` | `7d` | |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | see ARCHITECTURE.md, "AI support" |
 | `GEMINI_DAILY_REQUESTS` | `100` | keeps public users inside the free Gemini quota; set it below the limit at https://aistudio.google.com/rate-limit |
@@ -120,7 +129,7 @@ If a migration fails, the build fails and the previous version keeps running. In
 
 ## 6. Uptime ping (do not skip)
 
-Render's free plan puts the app to sleep after 15 minutes without requests. The graders' first request would then wait about a minute.
+Render's free plan puts the app to sleep after 15 minutes without requests. The first request would then wait about a minute.
 
 Set up a free monitor that calls `/health` every 10 minutes. `/health` touches neither Postgres nor Redis, so Neon can still pause and save compute-hours.
 
@@ -145,5 +154,7 @@ Every push to `main` redeploys by itself. Watch it in Render: **tomato-backend**
 | Build log: `Invalid environment: - DATABASE_URL: missing` | A value from step 4.5 was not saved. Add it under **Environment**. |
 | Build log: `Migration failed: ... password authentication failed` | `DATABASE_URL` was copied wrong. Copy it again from Neon. |
 | Build log: `tsc: not found` | The build command lost `--include=dev`. |
+| Smoke: eval check says 401 | `EVAL_KEY` in your `.env` is missing or not the one in Render. |
+| Website: the browser console says "blocked by CORS policy" | The site's address is not in `CORS_ORIGINS`, or it has a `/` at the end. |
 | Smoke: eval check says 404 | `EVAL_ENABLED` is not exactly `true`. |
 | Smoke: first check times out | The service is still building or asleep. Wait a minute and run it again. |
