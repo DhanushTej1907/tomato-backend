@@ -260,6 +260,10 @@ Tokens last `JWT_EXPIRES_IN` (default 7 days).
 
 How it works and why: [ARCHITECTURE.md](ARCHITECTURE.md), "The website's needs" and "Demo".
 
+## Website
+
+The website is in [web/](web/), a React app of its own: a first page with a 3D city that tells the story of one order, login, and "Try the demo". How to run and change it: [web/README.md](web/README.md).
+
 ## Scripts
 
 | Command | What it does |
@@ -348,3 +352,4 @@ The payment webhook and `/health` have no limit. An open live stream counts as o
 | Batching | Wrote the scoring functions, `formBatch` after the accept, the batch ETA for tracking and support, `pickup` and `batch_id` on the order, the simulator changes and 30 tests. A failing test showed that one of its own examples was a 31.6 % detour and that another test passed for the wrong reason; fixed both. Removed the row lock on purpose to see a test fail. Measured three versions, three runs each | Set the rules before the plan: accept transaction unchanged, 30 % limit with an example, no waiting for a batch, first customer protected, cancel behaviour, honest before and after numbers. Approved writing `batch_id` after the accept and asking free riders first, on condition that the runs show no clear loss |
 | Backend for the website | Listed the calls each page needs, then wrote CORS, `GET /api/orders`, `GET /api/restaurants`, offer details, the demo session and payment, `EVAL_KEY` and their tests. Found that the public admin login would have shown visitors each other's demos, and that the open eval endpoint got around the demo limits. Played a whole demo in a real browser from another address, checked that a third address is blocked, ran the simulator twice (300 orders, also with 1 customer) and counted the Redis commands of one demo (84) | Set the rules: no secret in the browser, the same payment code as the webhook, demos kept apart, accept code and rate limits unchanged. Approved the plan and the `@fastify/cors` package. Asked for `EVAL_KEY`, 80 of 100 AI requests for demos and the `DEMO_LIMIT_REACHED` code |
 | Rename to RiderFlow | Changed the name in the docs, `/docs`, `package.json` and script titles, reworded the mentions of the original brief, and listed the internal names it left alone | Chose the name and subtitle, and set the rule that nothing the running system depends on may change |
+| Website, part 1 | Wrote `web/`: the first page with a 3D city built in code, the scroll story, login, the demo button, simple role pages, still pictures for visitors without 3D, and 17 tests. Looked at its own screenshots and corrected them in several rounds (houses in front of the camera, unreadable text, an invisible road, still pictures that did not change). Tried login, demo and the demo limit in Edge against a local backend, and measured the frame rate | Set the name, slogan, look, storyboard steps and 3D rules (own models, text before 3D, still pictures, no drawing off screen); only true numbers from this README, marked as a simulation; no secret in `web/`. Approved the plan |
